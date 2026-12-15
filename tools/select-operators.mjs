@@ -22,8 +22,19 @@ if (process.env.EVENT_NAME === 'workflow_dispatch') {
     ? all.map(o => o.slug)
     : input.split(',').map(s => s.trim()).filter(Boolean);
 } else {
-  const dow = new Date().getUTCDay();
-  selected = all.filter(o => o.weekday === dow).map(o => o.slug);
+  const now = new Date();
+  const dow = now.getUTCDay();
+  // Week of month, 1..5 (ceil(day/7)). Monthly operators build
+  // only in their assigned week (1..4), so a fifth occurrence of a
+  // weekday builds weekly operators only — the Bronze quota
+  // (50 downloads / rolling 30 days) is the binding constraint:
+  // 5 weekly × ~4.3 + 19 monthly × 1 ≈ 41 downloads/month.
+  const weekOfMonth = Math.ceil(now.getUTCDate() / 7);
+  selected = all.filter(o => {
+    if (o.weekday !== dow) return false;
+    if (o.cadence === 'monthly') return o.week === weekOfMonth;
+    return true;
+  }).map(o => o.slug);
 }
 console.log(JSON.stringify(selected));
 if (process.env.GITHUB_OUTPUT) {
