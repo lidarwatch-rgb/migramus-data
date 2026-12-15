@@ -27,8 +27,10 @@ name: Build GTFS indexes
 on:
   schedule:
     - cron: '30 6 * * 1' # Mondays    — operators with "weekday": 1
+    - cron: '30 6 * * 2' # Tuesdays   — operators with "weekday": 2
     - cron: '30 6 * * 3' # Wednesdays — operators with "weekday": 3
     - cron: '30 6 * * 4' # Thursdays  — operators with "weekday": 4
+    - cron: '30 6 * * 5' # Fridays    — operators with "weekday": 5
   workflow_dispatch:
     inputs:
       operators:
