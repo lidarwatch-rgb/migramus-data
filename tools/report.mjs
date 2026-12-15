@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+// report.mjs <operator> [distDir] — prints a Markdown summary of a
+// built index (zip size, stop/route/trip counts, build time) for the
+// workflow's step summary. Pure read of dist/<operator>.json.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const operator = process.argv[2];
+const distDir = process.argv[3] || 'dist';
+if (!operator) { console.error('usage: node tools/report.mjs <operator> [distDir]'); process.exit(2); }
+const doc = JSON.parse(readFileSync(join(distDir, `${operator}.json`), 'utf8'));
+const s = doc.meta.stats;
+console.log(`### ${doc.meta.operator} (${doc.meta.operatorName || 'unknown operator'})`);
+console.log(`- zip: ${doc.meta.zipBytes} bytes`);
+console.log(`- stops: ${s.stops} · routes: ${s.routes} · trips: ${s.trips} · stop_times rows: ${s.stopTimesRows} · stops with routes: ${s.stopsWithRoutes}`);
+console.log(`- built: ${doc.meta.builtAt}`);
+try {
+  const tripsDoc = JSON.parse(readFileSync(join(distDir, `${operator}-trips.json`), 'utf8'));
+  console.log(`- trips index: ${Object.keys(tripsDoc.trips || {}).length} trips · ${Object.keys(tripsDoc.stopNames || {}).length} stop names`);
+} catch { /* trips index absent — the routes index above still stands */ }

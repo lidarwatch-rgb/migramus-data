@@ -1,0 +1,113 @@
+# Build GTFS indexes — the Migrabot offline precomputer.
+#
+# WHY WEEKLY, STAGGERED: the Trafiklab GTFS Regional STATIC dataset
+# is Bronze-quota'd at 50 downloads per rolling 30 days, and HEAD /
+# conditional / range requests count as downloads too. Static data
+# is republished nightly (~03:00–07:00 Europe/Stockholm) but
+# timetables change slowly, so each operator is rebuilt ONCE A WEEK,
+# on its own weekday (see operators.json): 2 operators × ~4.3 weeks
+# ≈ 9 downloads/month — comfortably inside the quota, with headroom
+# to add operators (≈4.3 downloads/month each; ~11 operators fit).
+# A daily build of just these 2 operators would cost ~61
+# downloads/month and blow the quota. If the key is ever upgraded to
+# a higher tier, daily becomes possible: add cron entries and set
+# every operator's weekday to match.
+#
+# Each run downloads an operator's zip EXACTLY ONCE (a single plain
+# GET — no HEAD, no Range), builds dist/<operator>.json, and the
+# refreshed indexes are committed back to this repo, versioned.
+# The Migrabot app reads the committed JSON via its raw URL
+# (MIGRAMUS_INDEX_BASE) and never touches the zip itself.
+#
+# Cron is UTC: 06:30 UTC ≈ 07:30 CET / 08:30 CEST — after
+# Samtrafiken's nightly update either way.
+
+name: Build GTFS indexes
+
+on:
+  schedule:
+    - cron: '30 6 * * 1' # Mondays    — operators with "weekday": 1
+    - cron: '30 6 * * 3' # Wednesdays — operators with "weekday": 3
+    - cron: '30 6 * * 4' # Thursdays  — operators with "weekday": 4
+  workflow_dispatch:
+    inputs:
+      operators:
+        description: 'Comma-separated operator slugs, or "all" (default). A manual run costs 1 download per operator built.'
+        required: false
+        default: 'all'
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      operators: ${{ steps.select.outputs.operators }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_OPERATORS: ${{ inputs.operators }}
+        run: node tools/select-operators.mjs
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.operators != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        operator: ${{ fromJSON(needs.plan.outputs.operators) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Download the operator feed (the one quota-counted download)
+        env:
+          TRAFIKLAB_GTFS_STATIC_KEY: ${{ secrets.TRAFIKLAB_GTFS_STATIC_KEY }}
+        run: |
+          mkdir -p work
+          # Samtrafiken answers 406 without an explicit Accept-Encoding.
+          curl -fL -H 'Accept-Encoding: gzip' \
+            -o "work/${{ matrix.operator }}.zip" \
+            "https://opendata.samtrafiken.se/gtfs/${{ matrix.operator }}/${{ matrix.operator }}.zip?key=${TRAFIKLAB_GTFS_STATIC_KEY}"
+          ls -l "work/${{ matrix.operator }}.zip"
+      - name: Build the index
+        run: node tools/build-index.mjs "${{ matrix.operator }}" --zip "work/${{ matrix.operator }}.zip" --out dist
+      - name: Report
+        run: node tools/report.mjs "${{ matrix.operator }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: index-${{ matrix.operator }}
+          path: |
+            dist/${{ matrix.operator }}.json
+            dist/${{ matrix.operator }}-trips.json
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: index-*
+          path: dist
+          merge-multiple: true
+      - name: Commit refreshed indexes
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add dist/*.json
+          if git diff --cached --quiet; then
+            echo 'No index changes — nothing to commit.'
+          else
+            git commit -m 'chore: refresh GTFS indexes'
+            git push
+          fi

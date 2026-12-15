@@ -1,0 +1,1 @@
+{"description":"Offline GTFS precomputer for Migrabot: builds compact per-operator line indexes from Trafiklab GTFS Regional static feeds.","engines":{"node":">=20"},"name":"migramus-data","private":true,"scripts":{"build":"node tools/build-index.mjs","test":"node tests/build-index.test.mjs"},"type":"module"}

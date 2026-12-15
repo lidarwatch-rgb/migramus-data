@@ -1,0 +1,4 @@
+# Downloaded feeds are quota-counted and huge — never commit them.
+*.zip
+work/
+node_modules/
