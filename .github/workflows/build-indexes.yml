@@ -63,6 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         operator: ${{ fromJSON(needs.plan.outputs.operators) }}
     steps:
@@ -76,7 +77,7 @@ jobs:
         run: |
           mkdir -p work
           # Samtrafiken answers 406 without an explicit Accept-Encoding.
-          curl -fL -H 'Accept-Encoding: gzip' \
+          curl -fL --retry 6 --retry-delay 20 --retry-all-errors -H 'Accept-Encoding: gzip' \
             -o "work/${{ matrix.operator }}.zip" \
             "https://opendata.samtrafiken.se/gtfs/${{ matrix.operator }}/${{ matrix.operator }}.zip?key=${TRAFIKLAB_GTFS_STATIC_KEY}"
           ls -l "work/${{ matrix.operator }}.zip"
@@ -94,6 +95,7 @@ jobs:
 
   publish:
     needs: build
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
