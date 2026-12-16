@@ -91,6 +91,7 @@ jobs:
           path: |
             dist/${{ matrix.operator }}.json
             dist/${{ matrix.operator }}-trips.json
+            dist/${{ matrix.operator }}-planner.json
           if-no-files-found: error
 
   publish:
