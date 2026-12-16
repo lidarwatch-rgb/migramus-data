@@ -10,8 +10,11 @@ which routes serve which stop, and each route's directions with
 ordered stops and shape polylines — plus a per-operator **trips
 index** (each trip's origin/destination and scheduled end times,
 and a stop-name map) that the app joins onto live vehicles so a
-tapped bus shows its whole journey — from Trafiklab's **GTFS
-Regional static** feeds (data © Samtrafiken, CC0).
+tapped bus shows its whole journey — plus a per-operator
+**planner dataset** (patterns, trips and services in routing form)
+that Migrabot's own journey planner will consume — from
+Trafiklab's **GTFS Regional static** feeds (data © Samtrafiken,
+CC0).
 
 ## Why this exists (why not parse in the app?)
 
@@ -60,12 +63,14 @@ from other APIs entirely — this index only draws lines).
 
 ```
 tools/build-index.mjs        the builder (Node ≥ 20, zero dependencies)
+tools/trim-trips.mjs         the trips index's trimmed v2 shape + v1→v2 converter
 tools/select-operators.mjs   workflow helper: who builds today / on dispatch
 tools/report.mjs             workflow helper: per-operator build summary
 operators.json               [{ slug, weekday }] — the build list (data, not code)
 .github/workflows/build-indexes.yml
 dist/<operator>.json         the committed line indexes (the app's data)
 dist/<operator>-trips.json   the committed trips indexes (journey ends per trip)
+dist/<operator>-planner.json the committed planner datasets (routing input)
 tests/build-index.test.mjs   synthetic-fixture test (npm test)
 ```
 
@@ -99,18 +104,18 @@ raw vs shown counts reported. The app's responses are identical in
 shape whichever path serves them, and carry `indexBuiltAt` (from
 `meta.builtAt`) when an index served them.
 
-## The trips index format (`dist/<operator>-trips.json`)
+## The trips index format (`dist/<operator>-trips.json`) — trimmed v2
 
 ```json
 {
-  "builtAt": "…", "operator": "<slug>",
-  "trips": { "<tripId>": {
-    "routeShort": "…", "routeType": 3, "mode": "bus", "headsign": "…",
-    "originId": "…", "originName": "…",
-    "destId": "…", "destName": "…",
-    "firstDeparture": "HH:MM:SS", "lastArrival": "HH:MM:SS"
-  } },
-  "stopNames": { "<stopId>": "<name>" }
+  "builtAt": "…", "operator": "<slug>", "v": 2,
+  "stops": [[ "<stopId>", "<name>" ], …],
+  "trips": { "<tripId>": [
+    "<routeShort>", "<routeType|null>",
+    "<originStopIndex>", "<destStopIndex>",
+    "<firstDeparture>", "<lastArrival>",
+    "<headsign — 7th element, only when non-empty>"
+  ] }
 }
 ```
 
@@ -118,20 +123,110 @@ One record per trip, built in the same streaming pass: the origin
 is the trip's lowest-`stop_sequence` stop_times row (its
 `departure_time`), the destination the highest (its
 `arrival_time`) — file order is never trusted. `routeType` is the
-route's GTFS `route_type` verbatim (null when the feed omits it)
-and `mode` is derived from it — 0 tram, 1 metro, 2 rail, 3 bus,
-4 ferry, anything else `other` — because a GTFS-RT vehicle carries
-only a trip_id: this join is the ONLY place a live vehicle's mode
-exists (SL's VehiclePositions feed mixes buses, metro, commuter
-rail, trams and ferries). Both fields are additive; older readers
-ignore them. Times are the feed's
+route's GTFS `route_type` verbatim (null when the feed omits it);
+the vehicle's `mode` is derived from it by the consumer — the
+basic types 0 tram, 1 metro, 2 rail, 3 bus, 4 ferry, plus the
+extended-taxonomy families Swedish feeds actually use (1xx rail,
+2xx coach→bus, 4xx urban rail→metro, 7xx/8xx bus, 9xx tram,
+10xx ferry), anything else `other` — because a GTFS-RT vehicle
+carries only a trip_id: this join is the ONLY place a live
+vehicle's mode exists (SL's VehiclePositions feed mixes buses,
+metro, commuter rail, trams and ferries). Times are the feed's
 own clock strings, kept exactly as published: GTFS times past
 24:00 (after-midnight services) stay `25:10:00`, never wrapped.
-`stopNames` covers every stop in the feed so the app can resolve
-the names of a live vehicle's upcoming stops too. The app fetches
-this file per operator (cached ~1 h per isolate) only when
-`MIGRAMUS_INDEX_BASE` is set; without it, vehicle panels simply
-show no journey ends — nothing is invented.
+The `stops` table covers every stop in the feed, so the app can
+resolve the names of a live vehicle's upcoming stops too, and
+each trip's origin/destination names through its stop indices.
+
+**Why the trimmed shape:** the original object-per-trip shape
+cost ~250 bytes/trip (field names plus the origin/destination
+names repeated on every trip) and put SL's index at
+**28,053,953 bytes** — too big to bundle with the app. The v2
+shape (positional arrays, names held once in the stop table,
+mode derived rather than stored) brings SL to **7,800,352
+bytes**. `tools/trim-trips.mjs` defines the shape and converts
+a v1 file; the builder emits v2 directly. The app normalises v2
+back to records at load and still reads v1 files unchanged.
+
+**How the app gets the file:** this repo is **private**, so raw
+URLs need auth and `MIGRAMUS_INDEX_BASE` cannot serve it. The
+app therefore uses the copy **bundled with the site** at
+`/data/<operator>-trips.json` (a static asset; the adapter tries
+the bundled copy first and the index base second, so a future
+public host slots in without code changes). To refresh the
+bundle, fetch the built file from this repo and trim it if it is
+ever a v1 file:
+
+```sh
+node tools/trim-trips.mjs dist/<operator>-trips.json <app>/data/<operator>-trips.json
+```
+
+(v2 files are already trimmed — copy them as-is.) Without any
+index, vehicle panels simply show no journey ends — nothing is
+invented.
+
+## The planner dataset format (`dist/<operator>-planner.json`) — v1
+
+The routing input for Migrabot's own journey planner (step 1 of
+replacing the per-request ResRobot planning, whose latency is the
+app's speed floor). Built in the same streaming pass as the other
+two files; **nothing in the app reads it yet** — it is published
+alongside them, versioned, for the planner step that follows.
+Positional arrays throughout, for the same reason the trips index
+went v2: field names and repeated strings are where the bytes go.
+
+```json
+{
+  "builtAt": "…", "operator": "<slug>", "v": 1,
+  "stops":    [[ "<stopId>", "<name>" ], …],
+  "routes":   [[ "<routeId>", "<shortName>", "<longName>",
+                 <routeType|null>, "<agencyName>" ], …],
+  "services": [[ <mask>, <start>, <end>,
+                 [<addedDate>, …], [<removedDate>, …] ], …],
+  "patterns": [[ <routeIndex>, <direction 0|1>,
+                 [<stopIndex>, …],
+                 [<arrOff>, <depOff>, …],
+                 "<headsign>" ], …],
+  "trips":    { "<tripId>": [ <patternIndex>, <firstDepartureSec>,
+                              <serviceIndex>, "<headsign>" ] }
+}
+```
+
+- **stops / routes** — tables the rest of the file indexes into.
+  Routes carry `route_type` verbatim (extended taxonomy included);
+  the mode is a pure derivation from it by the consumer, exactly
+  as in the trips index. `agencyName` resolves route → `agency_id`
+  → agency.txt, falling back to the feed's lone agency, then to
+  the operator display name.
+- **services** — the GTFS calendar, deduplicated by encoding and
+  emitted only when a trip references them. `mask` bit 0 = Monday
+  … bit 6 = Sunday; `start`/`end` are YYYYMMDD ints (0 = no
+  window, for calendar_dates-only services); the exception lists
+  are YYYYMMDD ints clipped to the service's own window when it
+  has one, and are omitted from the end while empty (4th element
+  present when either list is non-empty, 5th only when the
+  removed list is). A service_id found in neither calendar file
+  encodes as `[0, 0, 0]` — it never runs, honestly.
+- **patterns** — unique stop sequences per route + direction:
+  trips sharing route, direction, stop sequence AND offset
+  sequence share a pattern (the common case — trips on a line
+  differ only by first departure). The offsets array is flat,
+  `[arrival, departure]` seconds per stop **relative to the
+  trip's first departure**. The 5th element is the pattern's most
+  common trip headsign (ties keep trips.txt order), present only
+  when non-empty.
+- **trips** — one record per trip: its pattern, its first
+  departure in seconds since service-day midnight (may pass
+  86400 — after-midnight services keep the feed's >24:00 clock),
+  and its service. The 4th element is present ONLY when the
+  trip's headsign differs from its pattern's (`""` then means the
+  trip has no headsign even though the pattern does).
+
+A stop whose arrival/departure are both absent in the feed
+inherits its neighbours' times (arrival ← previous departure,
+departure ← arrival), so offsets stay monotonic; a trip with no
+usable time anywhere is omitted from the planner (the trips index
+still lists it).
 
 ## Owner setup (one time, by hand)
 
