@@ -178,7 +178,8 @@ went v2: field names and repeated strings are where the bytes go.
 ```json
 {
   "builtAt": "…", "operator": "<slug>", "v": 1,
-  "stops":    [[ "<stopId>", "<name>" ], …],
+  "stops":    [[ "<stopId>", "<name>", <lat|null>, <lon|null>,
+                 <parentStopIndex|null>, <locationType> ], …],
   "routes":   [[ "<routeId>", "<shortName>", "<longName>",
                  <routeType|null>, "<agencyName>" ], …],
   "services": [[ <mask>, <start>, <end>,
@@ -188,9 +189,30 @@ went v2: field names and repeated strings are where the bytes go.
                  [<arrOff>, <depOff>, …],
                  "<headsign>" ], …],
   "trips":    { "<tripId>": [ <patternIndex>, <firstDepartureSec>,
-                              <serviceIndex>, "<headsign>" ] }
+                              <serviceIndex>, "<headsign>" ] },
+  "footpaths": [[ <stopIndexA>, <stopIndexB>, <walkSec> ], …]
 }
 ```
+
+- **stops** — every stop in the feed, served or not. Beyond id
+  and name, a stop row carries its coordinates (rounded to 5
+  decimals, ~1 m; `null` when the feed has none), the INDEX of
+  its parent station in this same table (or `null`), and its
+  GTFS `location_type` — the last only when the feed gives one.
+  Trailing `null`s are trimmed, so a bare stop stays
+  `[id, name]` and a v1 consumer reading the first two elements
+  is unaffected. The parent index + coordinates are what let a
+  consumer build station groups and cross-operator links.
+- **footpaths** — precomputed walking links WITHIN one station:
+  every pair of stops sharing a parent (the station stop itself
+  plus its platform/bay children) gets one link, because trips
+  board at the children and changing vehicles at the station is
+  impossible without them. `walkSec` is the haversine distance
+  at 1.2 m/s clamped to [60, 300] s; when either stop lacks
+  coordinates the pair gets a flat 120 s. Pairs are sorted,
+  deduplicated, `stopIndexA < stopIndexB`. Links BETWEEN
+  operators are not in the file — a consumer derives them from
+  the stop coordinates + names (same name, a few hundred metres).
 
 - **stops / routes** — tables the rest of the file indexes into.
   Routes carry `route_type` verbatim (extended taxonomy included);
