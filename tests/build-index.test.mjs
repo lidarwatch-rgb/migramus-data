@@ -222,6 +222,9 @@ const FIXTURE_ZIP_2 = buildZip([
     'R4,4,Ferry Line,4',
     'R7,7,Funicular Line,7',
     'RX,X,Untyped Line,',
+    'R401,401,Metro Ext Line,401',
+    'R900,900,Tram Ext Line,900',
+    'R1000,1000,Ferry Ext Line,1000',
   ].join('\n'), 0),
   zipEntry('trips.txt', [
     'route_id,service_id,trip_id,trip_headsign,direction_id,shape_id',
@@ -233,6 +236,9 @@ const FIXTURE_ZIP_2 = buildZip([
     'R4,SV,TF,Gamma,0,',
     'R7,SV,T7,Gamma,0,',
     'RX,SV,TX,Gamma,0,',
+    'R401,SV,TE1,Gamma,0,',
+    'R900,SV,TE2,Gamma,0,',
+    'R1000,SV,TE3,Gamma,0,',
   ].join('\n'), 0),
   zipEntry('stop_times.txt', [
     'trip_id,arrival_time,departure_time,stop_id,stop_sequence',
@@ -253,6 +259,12 @@ const FIXTURE_ZIP_2 = buildZip([
     'T7,12:30:00,12:30:00,C,2',
     'TX,12:00:00,12:00:00,A,1',
     'TX,12:30:00,12:30:00,C,2',
+    'TE1,12:00:00,12:00:00,A,1',
+    'TE1,12:30:00,12:30:00,C,2',
+    'TE2,12:00:00,12:00:00,A,1',
+    'TE2,12:30:00,12:30:00,C,2',
+    'TE3,12:00:00,12:00:00,A,1',
+    'TE3,12:30:00,12:30:00,C,2',
   ].join('\n'), 0),
 ]);
 {
@@ -260,33 +272,193 @@ const FIXTURE_ZIP_2 = buildZip([
   writeFileSync(zip2Path, FIXTURE_ZIP_2);
   const stdout2 = execFileSync('node', [join(root, 'tools/build-index.mjs'), 'testop2', '--zip', zip2Path, '--out', outDir], { encoding: 'utf8' });
   const tripsDoc = JSON.parse(readFileSync(join(outDir, 'testop2-trips.json'), 'utf8'));
-  check('trips: TRIPS_SUMMARY line printed with counts', stdout2.includes('"operator":"testop2"') && stdout2.includes('TRIPS_SUMMARY') && stdout2.includes('"trips":8') && stdout2.includes('"stopNames":3'));
+  check('trips: TRIPS_SUMMARY line printed with counts', stdout2.includes('"operator":"testop2"') && stdout2.includes('TRIPS_SUMMARY') && stdout2.includes('"trips":11') && stdout2.includes('"stopNames":3'));
   check('trips: builtAt + operator provenance', tripsDoc.operator === 'testop2' && typeof tripsDoc.builtAt === 'string' && !Number.isNaN(Date.parse(tripsDoc.builtAt)));
-  const t1 = tripsDoc.trips.T1;
+  // The emitted shape is the TRIMMED v2 shape (tools/trim-trips.mjs):
+  // positional per-trip arrays over a shared stop table. Decode a
+  // record back to the journey it describes for the semantic checks.
+  const decodeTrip = (doc, id) => {
+    const a = doc.trips[id];
+    if (!Array.isArray(a)) return null;
+    const stop = (i) => (Array.isArray(doc.stops[i]) ? doc.stops[i] : [null, null]);
+    return {
+      routeShort: a[0], routeType: a[1],
+      originId: stop(a[2])[0], originName: stop(a[2])[1],
+      destId: stop(a[3])[0], destName: stop(a[3])[1],
+      firstDeparture: a[4], lastArrival: a[5], headsign: a[6] || '',
+      raw: a,
+    };
+  };
+  check('trips: emitted doc is the trimmed v2 shape', tripsDoc.v === 2 && Array.isArray(tripsDoc.stops) && !('stopNames' in tripsDoc));
+  const t1 = decodeTrip(tripsDoc, 'T1');
   check('trips: T1 journey ends come from stop_sequence, not file order',
     !!t1 && t1.originId === 'A' && t1.originName === 'Alpha' && t1.firstDeparture === '07:00:00'
     && t1.destId === 'C' && t1.destName === 'Gamma' && t1.lastArrival === '07:25:00');
-  check('trips: T1 route short name + headsign carried', !!t1 && t1.routeShort === '9' && t1.headsign === 'Gamma');
-  const t2 = tripsDoc.trips.T2;
+  check('trips: T1 route short name + headsign carried', !!t1 && t1.routeShort === '9' && t1.headsign === 'Gamma' && t1.raw.length === 7);
+  const t2 = decodeTrip(tripsDoc, 'T2');
   check('trips: T2 times past 24:00 kept exactly as published',
     !!t2 && t2.firstDeparture === '25:05:00' && t2.lastArrival === '25:40:00' && t2.originId === 'C' && t2.destId === 'A');
-  check('trips: T2 empty headsign stays empty (honest)', !!t2 && t2.headsign === '');
-  // Mode classification: route_type is carried verbatim and the
-  // derived mode follows the five basic GTFS types; anything else
-  // (extended type 7, a missing route_type) is honestly "other".
-  check('trips: mode derived from route_type (3 → bus, verbatim type kept)',
-    !!t1 && t1.routeType === 3 && t1.mode === 'bus');
-  check('trips: mode 0 → tram', !!tripsDoc.trips.T0 && tripsDoc.trips.T0.routeType === 0 && tripsDoc.trips.T0.mode === 'tram');
-  check('trips: mode 1 → metro', !!tripsDoc.trips.TM && tripsDoc.trips.TM.routeType === 1 && tripsDoc.trips.TM.mode === 'metro');
-  check('trips: mode 2 → rail', !!tripsDoc.trips.TR && tripsDoc.trips.TR.routeType === 2 && tripsDoc.trips.TR.mode === 'rail');
-  check('trips: mode 4 → ferry', !!tripsDoc.trips.TF && tripsDoc.trips.TF.routeType === 4 && tripsDoc.trips.TF.mode === 'ferry');
-  check('trips: extended route_type 7 → other', !!tripsDoc.trips.T7 && tripsDoc.trips.T7.routeType === 7 && tripsDoc.trips.T7.mode === 'other');
-  check('trips: missing route_type → other, type null', !!tripsDoc.trips.TX && tripsDoc.trips.TX.routeType === null && tripsDoc.trips.TX.mode === 'other');
-  check('trips: stopNames covers every stop in the feed',
-    tripsDoc.stopNames.A === 'Alpha' && tripsDoc.stopNames.B === 'Beta' && tripsDoc.stopNames.C === 'Gamma'
-    && Object.keys(tripsDoc.stopNames).length === 3);
+  check('trips: T2 empty headsign is omitted from the array (decodes to empty)', !!t2 && t2.raw.length === 6 && t2.headsign === '');
+  // Mode classification: the emitted file carries route_type
+  // VERBATIM (the mode is derived from it by the consumer); the
+  // build's own derivation is reported in TRIPS_SUMMARY's modes
+  // tally — the five basic types, the extended families SL uses
+  // (401 metro, 900 tram, 1000 ferry), and honestly "other" for an
+  // unassigned type (7) or a missing route_type.
+  check('trips: route_type carried verbatim (basic types)',
+    !!t1 && t1.routeType === 3
+    && decodeTrip(tripsDoc, 'T0').routeType === 0 && decodeTrip(tripsDoc, 'TM').routeType === 1
+    && decodeTrip(tripsDoc, 'TR').routeType === 2 && decodeTrip(tripsDoc, 'TF').routeType === 4);
+  check('trips: route_type carried verbatim (extended types + untyped)',
+    decodeTrip(tripsDoc, 'TE1').routeType === 401 && decodeTrip(tripsDoc, 'TE2').routeType === 900
+    && decodeTrip(tripsDoc, 'TE3').routeType === 1000 && decodeTrip(tripsDoc, 'T7').routeType === 7
+    && decodeTrip(tripsDoc, 'TX').routeType === null);
+  check('trips: TRIPS_SUMMARY modes tally follows the derivation (extended families included)',
+    stdout2.includes('"modes":{"bus":2,"tram":2,"metro":2,"rail":1,"ferry":2,"other":2}'));
+  check('trips: the stop table covers every stop in the feed',
+    tripsDoc.stops.length === 3
+    && tripsDoc.stops.some(([id, name]) => id === 'A' && name === 'Alpha')
+    && tripsDoc.stops.some(([id, name]) => id === 'B' && name === 'Beta')
+    && tripsDoc.stops.some(([id, name]) => id === 'C' && name === 'Gamma'));
   const routesDoc2 = JSON.parse(readFileSync(join(outDir, 'testop2.json'), 'utf8'));
   check('trips: the routes index is still written alongside', !!routesDoc2.meta && routesDoc2.meta.operator === 'testop2');
+}
+
+// ---------- planner dataset (dist/<operator>-planner.json) ----------
+// A third fixture exercising the routing dataset: two trips share
+// a pattern (same stops + offsets, different departures), one trip
+// differs only by a dwell (its own pattern), one runs the reverse
+// direction on a weekend service, one runs on a calendar_dates-only
+// service, one is an after-midnight service (first departure past
+// 86400 s), one stop's arrival is absent (inherits its departure),
+// and the calendar carries exceptions inside AND outside the
+// service window (the outside one must be clipped). P1's rows are
+// shuffled in file order — sequences come from stop_sequence.
+const FIXTURE_ZIP_3 = buildZip([
+  zipEntry('agency.txt', 'agency_id,agency_name\nAG1,Planner Test Transit\n', 0),
+  zipEntry('stops.txt', [
+    'stop_id,stop_name,stop_lat,stop_lon,parent_station',
+    'A,Alpha,64.7000,20.9000,',
+    'B,Beta,64.7100,20.9100,',
+    'C,Gamma,64.7200,20.9200,',
+    'D,Delta,64.7300,20.9300,',
+  ].join('\n'), 0),
+  zipEntry('routes.txt', [
+    'route_id,agency_id,route_short_name,route_long_name,route_type',
+    'RP,AG1,5,Alpha - Gamma,3',
+  ].join('\n'), 0),
+  zipEntry('calendar.txt', [
+    'service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date',
+    'WK,1,1,1,1,1,0,0,20260101,20261231',
+    'WE,0,0,0,0,0,1,1,20260101,20261231',
+  ].join('\n'), 0),
+  zipEntry('calendar_dates.txt', [
+    'service_id,date,exception_type',
+    'WK,20261225,2',
+    'WK,20261226,1',
+    'WK,20270105,1',
+    'DY,20260701,1',
+  ].join('\n'), 0),
+  zipEntry('trips.txt', [
+    'route_id,service_id,trip_id,trip_headsign,direction_id,shape_id',
+    'RP,WK,P1,Gamma,0,',
+    'RP,WK,P2,Gamma via Beta,0,',
+    'RP,WK,P3,Delta,0,',
+    'RP,WE,P4,Gamma,1,',
+    'RP,DY,P5,Gamma,0,',
+    'RP,WK,P6,,0,',
+  ].join('\n'), 0),
+  zipEntry('stop_times.txt', [
+    'trip_id,arrival_time,departure_time,stop_id,stop_sequence',
+    'P1,08:25:00,,C,3',
+    'P1,,08:00:00,A,1',
+    'P1,08:10:00,08:10:00,B,2',
+    'P2,,09:00:00,A,1',
+    'P2,,09:10:00,B,2',
+    'P2,09:25:00,,C,3',
+    'P3,,08:00:00,A,1',
+    'P3,08:10:00,08:13:00,B,2',
+    'P3,08:28:00,,C,3',
+    'P4,,10:00:00,C,1',
+    'P4,10:12:00,10:12:00,B,2',
+    'P4,10:25:00,,A,3',
+    'P5,,12:00:00,A,1',
+    'P5,12:10:00,12:10:00,B,2',
+    'P5,12:25:00,,C,3',
+    'P6,,25:10:00,A,1',
+    'P6,25:20:00,25:20:00,B,2',
+    'P6,25:35:00,,C,3',
+  ].join('\n'), 0),
+]);
+{
+  const zip3Path = join(tmp, 'testop3.zip');
+  writeFileSync(zip3Path, FIXTURE_ZIP_3);
+  const stdout3 = execFileSync('node', [join(root, 'tools/build-index.mjs'), 'testop3', '--zip', zip3Path, '--out', outDir], { encoding: 'utf8' });
+  const plan = JSON.parse(readFileSync(join(outDir, 'testop3-planner.json'), 'utf8'));
+  check('planner: PLANNER_SUMMARY printed with counts', stdout3.includes('PLANNER_SUMMARY') && stdout3.includes('"patterns":3') && stdout3.includes('"trips":6') && stdout3.includes('"services":3') && stdout3.includes('"stops":4'));
+  check('planner: provenance + version', plan.operator === 'testop3' && plan.v === 1 && typeof plan.builtAt === 'string' && !Number.isNaN(Date.parse(plan.builtAt)));
+  check('planner: stop table covers every stop (served or not)',
+    JSON.stringify(plan.stops) === JSON.stringify([['A', 'Alpha'], ['B', 'Beta'], ['C', 'Gamma'], ['D', 'Delta']]));
+  check('planner: route carries id, names, verbatim type and the agency name',
+    JSON.stringify(plan.routes) === JSON.stringify([['RP', '5', 'Alpha - Gamma', 3, 'Planner Test Transit']]));
+  // Patterns: [routeIndex, direction, stopIndexes, flat offsets, headsign?]
+  const pat0 = plan.patterns[0];
+  check('planner: pattern 0 is route 0 dir 0 over A,B,C with offsets relative to first departure',
+    pat0[0] === 0 && pat0[1] === 0 && JSON.stringify(pat0[2]) === '[0,1,2]'
+    && JSON.stringify(pat0[3]) === '[0,0,600,600,1500,1500]');
+  check('planner: pattern 0 headsign is the most common trip headsign', pat0.length === 5 && pat0[4] === 'Gamma');
+  const pat1 = plan.patterns[1];
+  check('planner: a different dwell makes a different pattern', pat1[0] === 0 && JSON.stringify(pat1[3]) === '[0,0,600,780,1680,1680]' && pat1[4] === 'Delta');
+  const pat2 = plan.patterns[2];
+  check('planner: reverse direction pattern walks C,B,A', pat2[1] === 1 && JSON.stringify(pat2[2]) === '[2,1,0]' && JSON.stringify(pat2[3]) === '[0,0,720,720,1500,1500]');
+  // Trips: [patternIndex, firstDepartureSec, serviceIndex, headsign?]
+  check('planner: P1 references pattern 0 + weekday service, headsign omitted (matches pattern)',
+    JSON.stringify(plan.trips.P1) === '[0,28800,0]');
+  check('planner: P2 shares P1’s pattern and carries its differing headsign',
+    JSON.stringify(plan.trips.P2) === '[0,32400,0,"Gamma via Beta"]');
+  check('planner: P3 references its own pattern', JSON.stringify(plan.trips.P3) === '[1,28800,0]');
+  check('planner: P4 references the reverse pattern + weekend service', JSON.stringify(plan.trips.P4) === '[2,36000,1]');
+  check('planner: P5 references pattern 0 + the dates-only service', JSON.stringify(plan.trips.P5) === '[0,43200,2]');
+  check('planner: P6 after-midnight first departure stays past 86400 s, empty headsign overrides explicitly',
+    JSON.stringify(plan.trips.P6) === '[0,90600,0,""]');
+  // Services: [mask, start, end, added?, removed?] — bit 0 = Monday.
+  check('planner: weekday service mask + window + exceptions clipped to the window',
+    JSON.stringify(plan.services[0]) === '[31,20260101,20261231,[20261226],[20261225]]');
+  check('planner: weekend service mask, no exception elements', JSON.stringify(plan.services[1]) === '[96,20260101,20261231]');
+  check('planner: calendar_dates-only service has no window, just its added date',
+    JSON.stringify(plan.services[2]) === '[0,0,0,[20260701]]');
+  // Fixture 1 has no calendar/agency files at all: the planner must
+  // still be emitted, its services honestly never-running, and the
+  // agency name honestly empty (testop is not a known operator).
+  const plan1 = JSON.parse(readFileSync(join(outDir, 'testop-planner.json'), 'utf8'));
+  check('planner: a feed without calendar files still emits, services never-running',
+    plan1.v === 1 && plan1.patterns.length >= 1
+    && JSON.stringify(plan1.services[plan1.trips.TA1[2]]) === '[0,0,0]');
+  check('planner: routes without agency_id fall back to the feed’s lone agency',
+    plan1.routes.every(r => r[4] === 'Test Operator'));
+}
+
+// ---------- trim-trips CLI: v1 file → trimmed v2 file ----------
+{
+  const v1 = {
+    builtAt: '2026-12-15T06:30:00.000Z', operator: 'trimop',
+    trips: {
+      X1: { routeShort: '5', routeType: 401, mode: 'other', headsign: '', originId: 'S1', originName: 'First', destId: 'S2', destName: 'Second', firstDeparture: '08:00:00', lastArrival: '08:30:00' },
+      X2: { routeShort: '5', routeType: 401, mode: 'other', headsign: 'Second', originId: 'S2', originName: 'Second', destId: 'S1', destName: 'First', firstDeparture: '09:00:00', lastArrival: '09:30:00' },
+    },
+    stopNames: { S1: 'First', S2: 'Second' },
+  };
+  const v1Path = join(tmp, 'trimop-trips-v1.json');
+  const v2Path = join(tmp, 'trimop-trips-v2.json');
+  writeFileSync(v1Path, JSON.stringify(v1));
+  const trimOut = execFileSync('node', [join(root, 'tools/trim-trips.mjs'), v1Path, v2Path], { encoding: 'utf8' });
+  const v2 = JSON.parse(readFileSync(v2Path, 'utf8'));
+  check('trim: CLI prints TRIM_SUMMARY with both sizes', trimOut.includes('TRIM_SUMMARY') && trimOut.includes('"trips":2') && trimOut.includes('"stops":2'));
+  check('trim: output is v2 and smaller than the v1 input', v2.v === 2 && JSON.stringify(v2).length < JSON.stringify(v1).length);
+  check('trim: journeys survive the conversion (names resolve via the stop table)',
+    Array.isArray(v2.trips.X1) && v2.stops[v2.trips.X1[2]][1] === 'First' && v2.stops[v2.trips.X1[3]][1] === 'Second'
+    && v2.trips.X1[1] === 401 && v2.trips.X1.length === 6
+    && v2.trips.X2[6] === 'Second');
 }
 
 // ---------- CLI honesty: nothing to build from ----------
