@@ -19,9 +19,12 @@
 // the compact ROUTING dataset (v1, positional arrays throughout,
 // defined below at buildPlanner) Migrabot's own journey planner
 // will consume — unique stop-sequence patterns with per-stop time
-// offsets, every trip referencing a pattern + a service, and the
+// offsets, every trip referencing a pattern + a service, the
 // GTFS calendar encoded as weekday-mask + validity window +
-// exception dates. It exists so the app can plan journeys from the
+// exception dates, stops carrying coordinates + parent-station
+// index + location_type, and precomputed same-station walking
+// links (footpaths) so the planner can change vehicles at a
+// station whose trips board at separate platform stops. It exists so the app can plan journeys from the
 // same offline indexes instead of asking ResRobot per request
 // (whose per-search latency is the app's speed floor). Nothing in
 // the app reads it yet — it is published alongside the other two
@@ -360,6 +363,62 @@ function gtfsDateToInt(str) {
   return /^\d{8}$/.test(v) ? Number(v) : 0;
 }
 
+// Same-station footpaths for the planner dataset. A station in
+// GTFS is a parent stop plus its children (platforms, bays,
+// entrances); trips board and alight at the CHILDREN, so without
+// walking links between them the planner cannot change vehicles
+// at the station at all (the step-2 engine proof: at Skellefteå
+// Centrum, 4 platform ids, most sampled journeys changed — some
+// from an absurd 5 h detour to the correct 1 h — once links
+// existed). Input: one row per emitted stop, in emitted order —
+// { lat, lon, parentIdx } with parentIdx an index into the same
+// array (or null). Output: sorted [stopIndexA, stopIndexB,
+// walkSec] triples, A < B, deduplicated. Walking time is the
+// haversine distance at 1.2 m/s clamped to [60, 300] s; when
+// either stop lacks coordinates the pair gets a flat 120 s (the
+// same-station platform change the proof used).
+const PLANNER_WALK_M_PER_SEC = 1.2;
+const PLANNER_WALK_MIN_SEC = 60;
+const PLANNER_WALK_MAX_SEC = 300;
+const PLANNER_WALK_FLAT_SEC = 120;
+function buildPlannerFootpaths(stopRows) {
+  const childrenByParent = new Map(); // parentIdx -> [childIdx, …]
+  stopRows.forEach((s, i) => {
+    if (s.parentIdx == null) return;
+    if (!childrenByParent.has(s.parentIdx)) childrenByParent.set(s.parentIdx, []);
+    childrenByParent.get(s.parentIdx).push(i);
+  });
+  const best = new Map(); // "a,b" -> walkSec (min wins)
+  const link = (a, b) => {
+    if (a === b) return;
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    const A = stopRows[lo];
+    const B = stopRows[hi];
+    let sec;
+    if (A.lat != null && A.lon != null && B.lat != null && B.lon != null) {
+      sec = Math.round(haversineMeters([A.lat, A.lon], [B.lat, B.lon]) / PLANNER_WALK_M_PER_SEC);
+      sec = Math.min(PLANNER_WALK_MAX_SEC, Math.max(PLANNER_WALK_MIN_SEC, sec));
+    } else {
+      sec = PLANNER_WALK_FLAT_SEC;
+    }
+    const key = `${lo},${hi}`;
+    if (!best.has(key) || sec < best.get(key)) best.set(key, sec);
+  };
+  for (const [parentIdx, children] of childrenByParent) {
+    const members = [parentIdx, ...children];
+    for (let i = 0; i < members.length; i++) {
+      for (let j = i + 1; j < members.length; j++) link(members[i], members[j]);
+    }
+  }
+  return [...best.entries()]
+    .map(([key, sec]) => {
+      const [a, b] = key.split(',').map(Number);
+      return [a, b, sec];
+    })
+    .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+
 // ---------- index building (mirrors buildBaseIndex + ensureRouteData) ----------
 
 // Unions one stop's route fold into another's (route -> headsigns).
@@ -380,8 +439,12 @@ async function buildIndex(zipPath, operator) {
   try {
     const stats = { zipBytes: zip.size, stops: 0, routes: 0, trips: 0, stopTimesRows: 0, stopsWithRoutes: 0 };
 
-    // stops
+    // stops. location_type goes in a SIDE map (mirroring
+    // routeAgency below): the emitted index records are the
+    // stopsById values verbatim and their shape is frozen, but
+    // the planner wants to tell stations (1) from platforms (0).
     const stopsById = new Map();
+    const stopLocType = new Map(); // stopId -> location_type (Number) or null
     for await (const s of entryRows(zip, 'stops.txt')) {
       if (!s.stop_id) continue;
       stopsById.set(s.stop_id, {
@@ -391,6 +454,7 @@ async function buildIndex(zipPath, operator) {
         lon: s.stop_lon === '' || s.stop_lon == null ? null : Number(s.stop_lon),
         parent: s.parent_station || null,
       });
+      stopLocType.set(s.stop_id, s.location_type === '' || s.location_type == null ? null : Number(s.location_type));
     }
     stats.stops = stopsById.size;
 
@@ -700,7 +764,18 @@ async function buildIndex(zipPath, operator) {
     // and repeated strings are where the bytes go):
     //
     //   { "builtAt": "…", "operator": "<slug>", "v": 1,
-    //     "stops":    [[ "<stopId>", "<name>" ], …],
+    //     "stops":    [[ "<stopId>", "<name>",
+    //                    <lat|null>, <lon|null>,
+    //                    <parentStopIndex|null>,
+    //                    <locationType> ], …],
+    //                                        // coordinates rounded
+    //                                        // to 5 decimals (~1 m);
+    //                                        // trailing nulls are
+    //                                        // trimmed, so a bare
+    //                                        // stop is [id, name];
+    //                                        // locationType (6th)
+    //                                        // appears only when
+    //                                        // the feed gives one
     //     "routes":   [[ "<routeId>", "<shortName>", "<longName>",
     //                    <routeType|null>, "<agencyName>" ], …],
     //     "services": [[ <mask>, <start>, <end>,
@@ -718,11 +793,24 @@ async function buildIndex(zipPath, operator) {
     //                                        // non-empty
     //     "trips": { "<tripId>": [ <patternIndex>,
     //                    <firstDepartureSec>, <serviceIndex>,
-    //                    "<headsign>" ] } }   // 4th ONLY when the
+    //                    "<headsign>" ] },   // 4th ONLY when the
     //                                        // trip's headsign
     //                                        // differs from its
     //                                        // pattern's ("" then
     //                                        // means: no headsign)
+    //     "footpaths": [[ <stopIndexA>, <stopIndexB>,
+    //                     <walkSec> ], …] }  // same-station walking
+    //                                        // links (see
+    //                                        // buildPlannerFootpaths)
+    //
+    // Stop coordinates + parents (step 3): a station's trips
+    // board at its platform stops, so the planner needs the
+    // station hierarchy AND the precomputed walking links
+    // between a station and its platforms to change vehicles
+    // there at all. Coordinates also let a consumer link stops
+    // ACROSS operators (same name + near) whose feeds share no
+    // ids. v stays 1: every addition is an extra element or key
+    // that a v1 consumer ignores.
     //
     // Routes carry route_type VERBATIM (extended taxonomy
     // included); the mode is a pure derivation from it, exactly as
@@ -742,7 +830,31 @@ async function buildIndex(zipPath, operator) {
     // trips index above still lists it); a stop whose times are
     // both absent inherits its neighbours' (arrival ← previous
     // departure, departure ← arrival), so offsets stay monotonic.
-    const plannerStops = [...stopsById.values()].map(s => [s.id, s.name]);
+    // Planner stops: id + name, then coordinates (5 decimals,
+    // ~1 m — enough for walking links, half the digits of the raw
+    // feed), the parent station's INDEX in this same table (or
+    // null), and location_type when the feed gives one. Trailing
+    // nulls are trimmed; interior nulls stay (a stop can have a
+    // location_type but no parent, and vice versa).
+    const plannerStops = [...stopsById.values()].map((s) => {
+      const row = [
+        s.id,
+        s.name,
+        s.lat == null ? null : round5(s.lat),
+        s.lon == null ? null : round5(s.lon),
+        s.parent != null && stopIndex.has(s.parent) ? stopIndex.get(s.parent) : null,
+        stopLocType.get(s.id) ?? null,
+      ];
+      while (row.length > 2 && row[row.length - 1] == null) row.pop();
+      return row;
+    });
+    // Same-station walking links over the FULL-precision
+    // coordinates (rounding above is emission-only).
+    const plannerFootpaths = buildPlannerFootpaths([...stopsById.values()].map((s) => ({
+      lat: s.lat,
+      lon: s.lon,
+      parentIdx: s.parent != null && stopIndex.has(s.parent) ? stopIndex.get(s.parent) : null,
+    })));
     const routeIndex = new Map(); // routeId -> index into plannerRoutes
     const plannerRoutes = [];
     for (const r of routesById.values()) {
@@ -861,12 +973,14 @@ async function buildIndex(zipPath, operator) {
       services: plannerServices,
       patterns: plannerPatterns,
       trips: plannerTrips,
+      footpaths: plannerFootpaths,
     };
     const plannerStats = {
       patterns: plannerPatterns.length,
       trips: Object.keys(plannerTrips).length,
       services: plannerServices.length,
       stops: plannerStops.length,
+      footpaths: plannerFootpaths.length,
     };
 
     return { index: indexDoc, trips: tripsDoc, tripsModes, planner: plannerDoc, plannerStats };
@@ -938,7 +1052,7 @@ async function main() {
     const plannerPath = join(args.outDir, `${args.operator}-planner.json`);
     await writeFile(plannerPath, JSON.stringify(plannerDoc));
     const plannerBytes = (await stat(plannerPath)).size;
-    console.log(`PLANNER_SUMMARY ${JSON.stringify({ operator: args.operator, patterns: plannerStats.patterns, trips: plannerStats.trips, services: plannerStats.services, stops: plannerStats.stops, indexBytes: plannerBytes, out: plannerPath })}`);
+    console.log(`PLANNER_SUMMARY ${JSON.stringify({ operator: args.operator, patterns: plannerStats.patterns, trips: plannerStats.trips, services: plannerStats.services, stops: plannerStats.stops, footpaths: plannerStats.footpaths, indexBytes: plannerBytes, out: plannerPath })}`);
   } finally {
     if (tempZip) { try { await unlink(tempZip); } catch { /* best effort */ } }
   }
@@ -948,4 +1062,4 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err) => { console.error('build-index failed:', err && err.message || err); process.exit(1); });
 }
 
-export { buildIndex, thinShape, parseCsvRecord, findEocd, parseCentralDirectory, gtfsTimeToSec, gtfsDateToInt };
+export { buildIndex, buildPlannerFootpaths, thinShape, parseCsvRecord, findEocd, parseCentralDirectory, gtfsTimeToSec, gtfsDateToInt };
