@@ -85,12 +85,12 @@ for (let i = 0; i <= 40; i++) {
 const FIXTURE_ZIP = buildZip([
   zipEntry('agency.txt', 'agency_id,agency_name\nTEST,Test Operator\n', 0), // must be ignored
   zipEntry('stops.txt', [
-    'stop_id,stop_name,stop_lat,stop_lon,parent_station',
-    'P1,Central Station,64.7500,20.9500,',
-    'C1,Central Station A,64.7501,20.9501,P1',
-    'C2,Central Station B,64.7502,20.9502,P1',
-    'N1,North End,64.7600,20.9600,',
-    'S1,South End,64.7400,20.9400,',
+    'stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type',
+    'P1,Central Station,64.7500,20.9500,,1',
+    'C1,Central Station A,64.7501,20.9501,P1,0',
+    'C2,Central Station B,64.7502,20.9502,P1,0',
+    'N1,North End,64.7600,20.9600,,',
+    'S1,South End,64.7400,20.9400,,',
   ].join('\n'), 0),
   zipEntry('routes.txt', [
     'route_id,route_short_name,route_long_name,route_type',
@@ -397,8 +397,12 @@ const FIXTURE_ZIP_3 = buildZip([
   const plan = JSON.parse(readFileSync(join(outDir, 'testop3-planner.json'), 'utf8'));
   check('planner: PLANNER_SUMMARY printed with counts', stdout3.includes('PLANNER_SUMMARY') && stdout3.includes('"patterns":3') && stdout3.includes('"trips":6') && stdout3.includes('"services":3') && stdout3.includes('"stops":4'));
   check('planner: provenance + version', plan.operator === 'testop3' && plan.v === 1 && typeof plan.builtAt === 'string' && !Number.isNaN(Date.parse(plan.builtAt)));
-  check('planner: stop table covers every stop (served or not)',
-    JSON.stringify(plan.stops) === JSON.stringify([['A', 'Alpha'], ['B', 'Beta'], ['C', 'Gamma'], ['D', 'Delta']]));
+  check('planner: stop table covers every stop (served or not), with coordinates',
+    JSON.stringify(plan.stops) === JSON.stringify([
+      ['A', 'Alpha', 64.7, 20.9], ['B', 'Beta', 64.71, 20.91],
+      ['C', 'Gamma', 64.72, 20.92], ['D', 'Delta', 64.73, 20.93]]));
+  check('planner: no parents in the feed → no footpaths',
+    JSON.stringify(plan.footpaths) === '[]');
   check('planner: route carries id, names, verbatim type and the agency name',
     JSON.stringify(plan.routes) === JSON.stringify([['RP', '5', 'Alpha - Gamma', 3, 'Planner Test Transit']]));
   // Patterns: [routeIndex, direction, stopIndexes, flat offsets, headsign?]
@@ -436,6 +440,73 @@ const FIXTURE_ZIP_3 = buildZip([
     && JSON.stringify(plan1.services[plan1.trips.TA1[2]]) === '[0,0,0]');
   check('planner: routes without agency_id fall back to the feed’s lone agency',
     plan1.routes.every(r => r[4] === 'Test Operator'));
+  // Fixture 1's station hierarchy in planner form: stop rows
+  // carry coordinates (5 decimals), the parent's INDEX and
+  // location_type (trailing nulls trimmed); the station and its
+  // two platforms — a few metres apart — are fully footpathed at
+  // the 60 s floor.
+  check('planner: stop rows carry coords, parent index and location_type',
+    JSON.stringify(plan1.stops[0]) === JSON.stringify(['P1', 'Central Station', 64.75, 20.95, null, 1])
+    && JSON.stringify(plan1.stops[1]) === JSON.stringify(['C1', 'Central Station A', 64.7501, 20.9501, 0, 0])
+    && JSON.stringify(plan1.stops[3]) === JSON.stringify(['N1', 'North End', 64.76, 20.96]));
+  check('planner: same-station footpaths link the station and both platforms',
+    JSON.stringify(plan1.footpaths) === JSON.stringify([[0, 1, 60], [0, 2, 60], [1, 2, 60]]));
+  check('planner: PLANNER_SUMMARY counts footpaths', stdout.includes('"footpaths":3'));
+}
+
+// ---------- planner footpaths: the walking-time rules ----------
+// A fourth fixture pinning buildPlannerFootpaths' arithmetic
+// through the emitted file: one station (ST, location_type 1)
+// with four platforms — Q1 at the station's own coordinates
+// (0 m → the 60 s floor), Q2 ~200 m north (distance / 1.2 m/s),
+// Q3 with NO coordinates (flat 120 s against everyone), Q4
+// ~1.1 km north (capped at 300 s) — plus DX, whose parent id is
+// absent from the feed: it must get no links and a null parent.
+const FIXTURE_ZIP_4 = buildZip([
+  zipEntry('stops.txt', [
+    'stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type',
+    'ST,Station,64.7500,20.9500,,1',
+    'Q1,Station,64.7500,20.9500,ST,0',
+    'Q2,Station,64.7518,20.9500,ST,0',
+    'Q3,Station,,,ST,0',
+    'Q4,Station,64.7600,20.9500,ST,0',
+    'DX,Dangle,64.7000,20.9000,MISSING,',
+  ].join('\n'), 0),
+  zipEntry('routes.txt', [
+    'route_id,route_short_name,route_long_name,route_type',
+    'RF,F,Station - Station,3',
+  ].join('\n'), 0),
+  zipEntry('trips.txt', [
+    'route_id,service_id,trip_id,trip_headsign,direction_id,shape_id',
+    'RF,SV,TF1,Station,0,',
+  ].join('\n'), 0),
+  zipEntry('stop_times.txt', [
+    'trip_id,arrival_time,departure_time,stop_id,stop_sequence',
+    'TF1,08:00:00,08:00:00,ST,1',
+    'TF1,08:02:00,08:02:00,Q1,2',
+  ].join('\n'), 0),
+]);
+{
+  const zip4Path = join(tmp, 'testop4.zip');
+  writeFileSync(zip4Path, FIXTURE_ZIP_4);
+  execFileSync('node', [join(root, 'tools/build-index.mjs'), 'testop4', '--zip', zip4Path, '--out', outDir], { encoding: 'utf8' });
+  const plan4 = JSON.parse(readFileSync(join(outDir, 'testop4-planner.json'), 'utf8'));
+  const walk = new Map(plan4.footpaths.map(([a, b, s]) => [`${a},${b}`, s]));
+  check('footpaths: every pair within the station group is linked (10 pairs)',
+    plan4.footpaths.length === 10);
+  check('footpaths: zero distance floors at 60 s', walk.get('0,1') === 60);
+  check('footpaths: ~200 m walks at distance / 1.2 m/s',
+    walk.get('0,2') >= 160 && walk.get('0,2') <= 175 && walk.get('1,2') === walk.get('0,2'));
+  check('footpaths: a stop without coordinates gets the flat 120 s',
+    walk.get('0,3') === 120 && walk.get('1,3') === 120 && walk.get('2,3') === 120 && walk.get('3,4') === 120);
+  check('footpaths: long walks cap at 300 s', walk.get('0,4') === 300 && walk.get('2,4') === 300);
+  check('footpaths: pairs are sorted with A < B',
+    plan4.footpaths.every(([a, b], i) => a < b && (i === 0 || plan4.footpaths[i - 1][0] < a || (plan4.footpaths[i - 1][0] === a && plan4.footpaths[i - 1][1] < b))));
+  check('footpaths: a dangling parent yields no links and a null parent index',
+    !plan4.footpaths.some(([a, b]) => a === 5 || b === 5)
+    && JSON.stringify(plan4.stops[5]) === JSON.stringify(['DX', 'Dangle', 64.7, 20.9]));
+  check('footpaths: a coordinate-less stop keeps null coords but its parent index',
+    JSON.stringify(plan4.stops[3]) === JSON.stringify(['Q3', 'Station', null, null, 0, 0]));
 }
 
 // ---------- trim-trips CLI: v1 file → trimmed v2 file ----------
