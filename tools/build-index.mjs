@@ -6,13 +6,26 @@
 // the zip: dist/<operator>.json with stops, routes, the stop→routes
 // fold (station-hierarchy union applied) and, per route, the
 // directions with ordered stops + thinned shape polylines — plus
-// dist/<operator>-trips.json, the per-trip journey index (origin /
-// destination stops, scheduled first departure + last arrival, the
-// route's GTFS route_type + a derived mode string, and a stop-id →
-// name map) the app joins onto live vehicles by tripId so a tapped
-// vehicle can show its whole journey AND its real mode (an SL
-// VehiclePositions vehicle carries only a trip_id — whether it is a
-// bus, metro, tram, commuter train or ferry exists nowhere else).
+// dist/<operator>-trips.json, the per-trip journey index in the
+// TRIMMED v2 shape defined by tools/trim-trips.mjs (positional
+// per-trip arrays referencing a shared stop table — the full
+// object shape cost ~250 bytes/trip and put SL's index at 28 MB,
+// too big for the app to bundle) the app joins onto live vehicles
+// by tripId so a tapped vehicle can show its whole journey AND its
+// real mode (an SL VehiclePositions vehicle carries only a
+// trip_id — whether it is a bus, metro, tram, commuter train or
+// ferry exists nowhere else; the mode is derived from the carried
+// route_type by the consumer). Plus dist/<operator>-planner.json:
+// the compact ROUTING dataset (v1, positional arrays throughout,
+// defined below at buildPlanner) Migrabot's own journey planner
+// will consume — unique stop-sequence patterns with per-stop time
+// offsets, every trip referencing a pattern + a service, and the
+// GTFS calendar encoded as weekday-mask + validity window +
+// exception dates. It exists so the app can plan journeys from the
+// same offline indexes instead of asking ResRobot per request
+// (whose per-search latency is the app's speed floor). Nothing in
+// the app reads it yet — it is published alongside the other two
+// files, versioned, ready for the planner step.
 //
 // Why offline: Trafiklab's GTFS Regional STATIC dataset is Bronze-
 // quota'd at 50 downloads per rolling 30 days (HEAD and conditional/
@@ -47,6 +60,7 @@ import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { toTrimmedTripsDoc } from './trim-trips.mjs';
 
 // GTFS Regional operator display names (mirrors GTFS_STATIC_OPERATORS
 // in resrobot-web's gtfsstatic.js — keep the two in step).
@@ -294,14 +308,56 @@ function thinShape(points, minMeters = 25, cap = 1500) {
   return kept;
 }
 
-// GTFS route_type → Migrabot vehicle mode. Only the five basic
-// route types have a mode; everything else (extended GTFS types, a
-// missing route_type, a trip whose route is absent from routes.txt)
-// is "other" — the app shows such a vehicle without a mode claim
-// rather than guessing one.
+// GTFS route_type → Migrabot vehicle mode. The five basic types
+// map directly. Swedish feeds (SL above all) use the EXTENDED
+// route-type taxonomy, whose types group into families by their
+// leading digit(s): 1xx railway, 2xx coach, 4xx urban rail
+// (401 Metro, 402 Underground, …), 7xx bus, 8xx trolleybus,
+// 9xx tram, 10xx water transport. The families map onto the same
+// modes (a coach or trolleybus is a bus for the map; urban rail is
+// metro). Anything else (an unassigned family, a missing
+// route_type, a trip whose route is absent from routes.txt) is
+// "other" — the app shows such a vehicle without a mode claim
+// rather than guessing one. This function is the canonical
+// statement of the mapping: the app derives each vehicle's mode
+// from the index's verbatim routeType with the same rules
+// (functions/adapters/gtfsrt.js, modeForRouteType), and the build
+// uses it for the TRIPS_SUMMARY mode distribution.
 const MODE_BY_ROUTE_TYPE = { 0: 'tram', 1: 'metro', 2: 'rail', 3: 'bus', 4: 'ferry' };
 function modeForRouteType(routeType) {
-  return MODE_BY_ROUTE_TYPE[routeType] || 'other';
+  if (routeType == null || typeof routeType !== 'number' || !Number.isFinite(routeType)) return 'other';
+  if (MODE_BY_ROUTE_TYPE[routeType]) return MODE_BY_ROUTE_TYPE[routeType];
+  if (routeType >= 100 && routeType < 200) return 'rail';
+  if (routeType >= 200 && routeType < 300) return 'bus';
+  if (routeType >= 400 && routeType < 500) return 'metro';
+  if (routeType >= 700 && routeType < 900) return 'bus';
+  if (routeType >= 900 && routeType < 1000) return 'tram';
+  if (routeType >= 1000 && routeType < 1100) return 'ferry';
+  return 'other';
+}
+
+// ---------- planner helpers ----------
+
+// GTFS clock string ("08:00:00", "25:10:00" — hours may pass 24 for
+// after-midnight services) → seconds since service-day midnight.
+// Empty or malformed → null (callers fall back arrival↔departure).
+function gtfsTimeToSec(str) {
+  if (!str) return null;
+  const parts = String(str).split(':');
+  if (parts.length < 2) return null;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  const s = parts.length > 2 ? Number(parts[2]) : 0;
+  if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
+  return h * 3600 + m * 60 + s;
+}
+
+// GTFS calendar date ("20261216") → the integer 20261216. Ints
+// compare chronologically and cost fewer bytes than strings in the
+// emitted JSON. Invalid → 0 ("no date").
+function gtfsDateToInt(str) {
+  const v = String(str || '').trim();
+  return /^\d{8}$/.test(v) ? Number(v) : 0;
 }
 
 // ---------- index building (mirrors buildBaseIndex + ensureRouteData) ----------
@@ -338,8 +394,11 @@ async function buildIndex(zipPath, operator) {
     }
     stats.stops = stopsById.size;
 
-    // routes
+    // routes. routeAgency is a SIDE map (route_id → agency_id): the
+    // emitted route records must not gain fields (the line index's
+    // format is frozen), but the planner needs each route's agency.
     const routesById = new Map();
+    const routeAgency = new Map();
     for await (const r of entryRows(zip, 'routes.txt')) {
       if (!r.route_id) continue;
       routesById.set(r.route_id, {
@@ -348,8 +407,46 @@ async function buildIndex(zipPath, operator) {
         longName: r.route_long_name || '',
         type: r.route_type === '' || r.route_type == null ? null : Number(r.route_type),
       });
+      routeAgency.set(r.route_id, r.agency_id || '');
     }
     stats.routes = routesById.size;
+
+    // agency names (planner only): agency_id → agency_name. Feeds
+    // with a single agency often omit agency_id on routes entirely;
+    // buildPlanner falls back to the lone agency's name then.
+    const agencyNames = new Map();
+    for await (const a of entryRows(zip, 'agency.txt')) {
+      if (!a.agency_id) continue;
+      agencyNames.set(a.agency_id, a.agency_name || '');
+    }
+
+    // GTFS calendar (planner only): service_id → { mask, start,
+    // end } with mask bit 0 = Monday … bit 6 = Sunday (the column
+    // order of calendar.txt), dates as YYYYMMDD ints (0 = none);
+    // plus calendar_dates exceptions per service (1 = added,
+    // 2 = removed), held as int sets until emission.
+    const calendarByService = new Map();
+    for await (const c of entryRows(zip, 'calendar.txt')) {
+      if (!c.service_id) continue;
+      const days = [c.monday, c.tuesday, c.wednesday, c.thursday, c.friday, c.saturday, c.sunday];
+      let mask = 0;
+      for (let d = 0; d < 7; d++) if (days[d] === '1') mask |= (1 << d);
+      calendarByService.set(c.service_id, {
+        mask,
+        start: gtfsDateToInt(c.start_date),
+        end: gtfsDateToInt(c.end_date),
+      });
+    }
+    const calendarDates = new Map(); // serviceId -> { added: Set<int>, removed: Set<int> }
+    for await (const cd of entryRows(zip, 'calendar_dates.txt')) {
+      if (!cd.service_id) continue;
+      const date = gtfsDateToInt(cd.date);
+      if (!date) continue;
+      let exc = calendarDates.get(cd.service_id);
+      if (!exc) { exc = { added: new Set(), removed: new Set() }; calendarDates.set(cd.service_id, exc); }
+      if (cd.exception_type === '1') exc.added.add(date);
+      else if (cd.exception_type === '2') exc.removed.add(date);
+    }
 
     // trips: the fold lookup, plus per-(route, direction) aggregates
     // for representative-trip selection (the adapter computes these
@@ -360,6 +457,7 @@ async function buildIndex(zipPath, operator) {
       if (!t.trip_id) continue;
       const trip = {
         routeId: t.route_id || '',
+        serviceId: t.service_id || '',
         headsign: t.trip_headsign || '',
         directionId: t.direction_id === '' || t.direction_id == null ? '0' : String(t.direction_id),
         shapeId: t.shape_id || null,
@@ -376,15 +474,30 @@ async function buildIndex(zipPath, operator) {
 
     // stop_times pass 1: the stop→routes fold + per-trip stop counts
     // + per-trip journey ends (first/last row BY stop_sequence — file
-    // order is not trusted) for the trips index.
+    // order is not trusted) for the trips index + the planner's raw
+    // per-trip rows. Planner rows are one flat number array per trip
+    // ([seq, stopIndex, arrSec, depSec] × stops, -1 = time absent) —
+    // the only stop_times-sized structure the planner keeps, so the
+    // streaming profile stays one array per trip rather than an
+    // object per row. stopIndex follows stopsById insertion order,
+    // which is the emitted stops order in every index.
     const stopRoutes = new Map(); // stopId -> Map(routeId -> Set<headsign>)
     const tripStopCounts = new Map(); // tripId -> stop count
     const tripEnds = new Map(); // tripId -> { firstSeq, firstStopId, firstDeparture, lastSeq, lastStopId, lastArrival }
+    const stopIndex = new Map(); // stopId -> index into the stops table
+    for (const id of stopsById.keys()) stopIndex.set(id, stopIndex.size);
+    const plannerRows = new Map(); // tripId -> flat [seq, stopIndex, arrSec, depSec, …]
     for await (const st of entryRows(zip, 'stop_times.txt')) {
       if (!st.trip_id || !st.stop_id) continue;
       const trip = tripsById.get(st.trip_id);
       if (!trip) continue;
       stats.stopTimesRows += 1;
+      const arrSec = gtfsTimeToSec(st.arrival_time);
+      const depSec = gtfsTimeToSec(st.departure_time);
+      let prow = plannerRows.get(st.trip_id);
+      if (!prow) { prow = []; plannerRows.set(st.trip_id, prow); }
+      const sIdx = stopIndex.get(st.stop_id);
+      prow.push(Number(st.stop_sequence) || 0, sIdx === undefined ? -1 : sIdx, arrSec == null ? -1 : arrSec, depSec == null ? -1 : depSec);
       tripStopCounts.set(st.trip_id, (tripStopCounts.get(st.trip_id) || 0) + 1);
       const seq = Number(st.stop_sequence) || 0;
       let ends = tripEnds.get(st.trip_id);
@@ -541,14 +654,21 @@ async function buildIndex(zipPath, operator) {
     };
 
     // The trips index (dist/<operator>-trips.json): one record per
-    // trip with its journey ends and its mode (routeType verbatim
-    // from routes.txt + the derived mode string — additive fields;
-    // older readers simply ignore them). Times are the feed's own clock
+    // trip with its journey ends. Times are the feed's own clock
     // strings, kept exactly as published — GTFS times past 24:00
     // (after-midnight services) stay "25:10:00", never wrapped.
     // stopNames covers EVERY stop in stops.txt so the app can also
-    // resolve the names of a live vehicle's upcoming stops.
+    // resolve the names of a live vehicle's upcoming stops. The
+    // records are assembled in the full (v1) shape here and then
+    // converted to the TRIMMED v2 shape (tools/trim-trips.mjs) for
+    // emission: the v1 shape's per-trip origin/destination names
+    // duplicate the stop table and its field names cost ~130
+    // bytes/trip — SL's v1 file was 28 MB, too big for the app to
+    // bundle. The mode distribution is tallied from the v1 records
+    // (mode is a pure derivation from routeType) for the build
+    // report; the emitted file carries routeType alone.
     const tripsJson = {};
+    const tripsModes = {};
     for (const [tripId, trip] of tripsById) {
       const ends = tripEnds.get(tripId);
       if (!ends || !ends.firstStopId) continue;
@@ -567,12 +687,189 @@ async function buildIndex(zipPath, operator) {
         firstDeparture: ends.firstDeparture,
         lastArrival: ends.lastArrival,
       };
+      const m = tripsJson[tripId].mode;
+      tripsModes[m] = (tripsModes[m] || 0) + 1;
     }
     const stopNames = {};
     for (const s of stopsById.values()) stopNames[s.id] = s.name;
-    const tripsDoc = { builtAt, operator, trips: tripsJson, stopNames };
+    const tripsDoc = toTrimmedTripsDoc({ builtAt, operator, trips: tripsJson, stopNames });
 
-    return { index: indexDoc, trips: tripsDoc };
+    // The planner dataset (dist/<operator>-planner.json, v1) — the
+    // routing input for Migrabot's own journey planner. Positional
+    // arrays throughout (the trips index's v2 lesson: field names
+    // and repeated strings are where the bytes go):
+    //
+    //   { "builtAt": "…", "operator": "<slug>", "v": 1,
+    //     "stops":    [[ "<stopId>", "<name>" ], …],
+    //     "routes":   [[ "<routeId>", "<shortName>", "<longName>",
+    //                    <routeType|null>, "<agencyName>" ], …],
+    //     "services": [[ <mask>, <start>, <end>,
+    //                    [<addedDate>, …],   // 4th, only when either
+    //                    [<removedDate>, …]  // exception list is
+    //                  ], …],                 // non-empty; 5th only
+    //                                        // when removed is
+    //     "patterns": [[ <routeIndex>, <direction 0|1>,   // non-empty
+    //                    [<stopIndex>, …],
+    //                    [<arrOff>, <depOff>, …],  // flat, per stop,
+    //                                        // seconds relative to
+    //                                        // the trip's first
+    //                                        // departure
+    //                    "<headsign>" ], …],  // 5th, only when
+    //                                        // non-empty
+    //     "trips": { "<tripId>": [ <patternIndex>,
+    //                    <firstDepartureSec>, <serviceIndex>,
+    //                    "<headsign>" ] } }   // 4th ONLY when the
+    //                                        // trip's headsign
+    //                                        // differs from its
+    //                                        // pattern's ("" then
+    //                                        // means: no headsign)
+    //
+    // Routes carry route_type VERBATIM (extended taxonomy
+    // included); the mode is a pure derivation from it, exactly as
+    // in the trips index — the consumer derives, never the file.
+    // agencyName resolves route → agency_id → agency.txt, falling
+    // back to the feed's lone agency, then to the operator display
+    // name. Services are deduplicated by encoding and only emitted
+    // when a trip references them: mask bit 0 = Monday … bit 6 =
+    // Sunday; start/end are YYYYMMDD ints (0 = no window, for
+    // calendar_dates-only services); exceptions are YYYYMMDD ints
+    // clipped to the service's own window when it has one. A
+    // service_id found in neither calendar file encodes as
+    // [0, 0, 0] — it never runs, honestly. Times are seconds since
+    // service-day midnight and may pass 86400 (after-midnight
+    // services keep the feed's >24:00 clock). A trip whose rows
+    // carry no usable time at all is omitted from the planner (the
+    // trips index above still lists it); a stop whose times are
+    // both absent inherits its neighbours' (arrival ← previous
+    // departure, departure ← arrival), so offsets stay monotonic.
+    const plannerStops = [...stopsById.values()].map(s => [s.id, s.name]);
+    const routeIndex = new Map(); // routeId -> index into plannerRoutes
+    const plannerRoutes = [];
+    for (const r of routesById.values()) {
+      routeIndex.set(r.routeId, plannerRoutes.length);
+      const agencyId = routeAgency.get(r.routeId);
+      let agencyName = (agencyId && agencyNames.get(agencyId)) || '';
+      if (!agencyName && agencyNames.size === 1) agencyName = [...agencyNames.values()][0];
+      if (!agencyName) agencyName = OPERATOR_NAMES[operator] || '';
+      plannerRoutes.push([r.routeId, r.shortName, r.longName, r.type, agencyName]);
+    }
+
+    const plannerServices = [];
+    const serviceIndexByKey = new Map(); // encoding JSON -> index
+    const serviceIndexById = new Map(); // service_id -> index
+    function plannerServiceIndex(serviceId) {
+      let idx = serviceIndexById.get(serviceId);
+      if (idx !== undefined) return idx;
+      const cal = calendarByService.get(serviceId);
+      const exc = calendarDates.get(serviceId);
+      const start = cal ? cal.start : 0;
+      const end = cal ? cal.end : 0;
+      const inWindow = (d) => (!start || !end || (d >= start && d <= end));
+      const added = exc ? [...exc.added].filter(inWindow).sort((a, b) => a - b) : [];
+      const removed = exc ? [...exc.removed].filter(inWindow).sort((a, b) => a - b) : [];
+      const enc = [cal ? cal.mask : 0, start, end];
+      if (added.length || removed.length) enc.push(added);
+      if (removed.length) enc.push(removed);
+      const key = JSON.stringify(enc);
+      idx = serviceIndexByKey.get(key);
+      if (idx === undefined) {
+        idx = plannerServices.length;
+        plannerServices.push(enc);
+        serviceIndexByKey.set(key, idx);
+      }
+      serviceIndexById.set(serviceId, idx);
+      return idx;
+    }
+
+    // Pattern grouping: trips sharing route + direction + stop
+    // sequence + offset sequence share a pattern (the common case
+    // by far — trips on a line differ only by first departure).
+    const patternIndexByKey = new Map();
+    const patternInternals = []; // { routeIdx, dir, stops, offs, headsignCounts }
+    const plannerTripInfo = new Map(); // tripId -> { patternIdx, firstDep, serviceId, headsign }
+    for (const [tripId, trip] of tripsById) {
+      const flat = plannerRows.get(tripId);
+      if (!flat || flat.length < 4) continue;
+      const rows = [];
+      for (let i = 0; i < flat.length; i += 4) {
+        rows.push({ seq: flat[i], stop: flat[i + 1], arr: flat[i + 2], dep: flat[i + 3] });
+      }
+      rows.sort((a, b) => a.seq - b.seq);
+      // A row naming a stop the feed never defines (stop index -1)
+      // makes the trip unroutable — leave it out of the planner.
+      if (rows.some(r => r.stop < 0)) continue;
+      // Fill missing times: a missing side inherits the other side;
+      // a fully missing stop inherits the previous departure
+      // (leading gaps take the trip's first known time).
+      let firstKnown = null;
+      for (const r of rows) {
+        const t = r.arr >= 0 ? r.arr : (r.dep >= 0 ? r.dep : null);
+        if (t != null) { firstKnown = t; break; }
+      }
+      if (firstKnown == null) continue; // no usable time anywhere
+      let lastDep = firstKnown;
+      for (const r of rows) {
+        if (r.arr < 0) r.arr = r.dep >= 0 ? r.dep : lastDep;
+        if (r.dep < 0) r.dep = r.arr;
+        lastDep = r.dep;
+      }
+      const firstDep = rows[0].dep;
+      const stopsArr = rows.map(r => r.stop);
+      const offs = [];
+      for (const r of rows) offs.push(r.arr - firstDep, r.dep - firstDep);
+      const rIdx = routeIndex.get(trip.routeId);
+      if (rIdx === undefined) continue;
+      const dir = Number(trip.directionId) || 0;
+      const key = `${rIdx}|${dir}|${stopsArr.join(',')}|${offs.join(',')}`;
+      let pIdx = patternIndexByKey.get(key);
+      if (pIdx === undefined) {
+        pIdx = patternInternals.length;
+        patternInternals.push({ routeIdx: rIdx, dir, stops: stopsArr, offs, headsignCounts: new Map() });
+        patternIndexByKey.set(key, pIdx);
+      }
+      if (trip.headsign) {
+        const counts = patternInternals[pIdx].headsignCounts;
+        counts.set(trip.headsign, (counts.get(trip.headsign) || 0) + 1);
+      }
+      plannerTripInfo.set(tripId, { patternIdx: pIdx, firstDep, serviceId: trip.serviceId, headsign: trip.headsign });
+    }
+    // Pattern headsign = the pattern's most common trip headsign
+    // (ties keep trips.txt order, the house rule).
+    const patternHeadsigns = patternInternals.map((p) => {
+      let best = '';
+      let bestCount = 0;
+      for (const [h, c] of p.headsignCounts) if (c > bestCount) { best = h; bestCount = c; }
+      return best;
+    });
+    const plannerPatterns = patternInternals.map((p, i) => {
+      const rec = [p.routeIdx, p.dir, p.stops, p.offs];
+      if (patternHeadsigns[i]) rec.push(patternHeadsigns[i]);
+      return rec;
+    });
+    const plannerTrips = {};
+    for (const [tripId, info] of plannerTripInfo) {
+      const rec = [info.patternIdx, info.firstDep, plannerServiceIndex(info.serviceId)];
+      if (info.headsign !== patternHeadsigns[info.patternIdx]) rec.push(info.headsign);
+      plannerTrips[tripId] = rec;
+    }
+    const plannerDoc = {
+      builtAt,
+      operator,
+      v: 1,
+      stops: plannerStops,
+      routes: plannerRoutes,
+      services: plannerServices,
+      patterns: plannerPatterns,
+      trips: plannerTrips,
+    };
+    const plannerStats = {
+      patterns: plannerPatterns.length,
+      trips: Object.keys(plannerTrips).length,
+      services: plannerServices.length,
+      stops: plannerStops.length,
+    };
+
+    return { index: indexDoc, trips: tripsDoc, tripsModes, planner: plannerDoc, plannerStats };
   } finally {
     await zip.close();
     if (realPath !== zipPath) { try { await unlink(realPath); } catch { /* temp cleanup is best effort */ } }
@@ -627,7 +924,7 @@ async function main() {
     zipPath = tempZip;
   }
   try {
-    const { index: doc, trips: tripsDoc } = await buildIndex(zipPath, args.operator);
+    const { index: doc, trips: tripsDoc, tripsModes, planner: plannerDoc, plannerStats } = await buildIndex(zipPath, args.operator);
     await mkdir(args.outDir, { recursive: true });
     const outPath = join(args.outDir, `${args.operator}.json`);
     await writeFile(outPath, JSON.stringify(doc));
@@ -637,7 +934,11 @@ async function main() {
     const tripsPath = join(args.outDir, `${args.operator}-trips.json`);
     await writeFile(tripsPath, JSON.stringify(tripsDoc));
     const tripsBytes = (await stat(tripsPath)).size;
-    console.log(`TRIPS_SUMMARY ${JSON.stringify({ operator: args.operator, trips: Object.keys(tripsDoc.trips).length, stopNames: Object.keys(tripsDoc.stopNames).length, indexBytes: tripsBytes, out: tripsPath })}`);
+    console.log(`TRIPS_SUMMARY ${JSON.stringify({ operator: args.operator, trips: Object.keys(tripsDoc.trips).length, stopNames: tripsDoc.stops.length, modes: tripsModes, indexBytes: tripsBytes, out: tripsPath })}`);
+    const plannerPath = join(args.outDir, `${args.operator}-planner.json`);
+    await writeFile(plannerPath, JSON.stringify(plannerDoc));
+    const plannerBytes = (await stat(plannerPath)).size;
+    console.log(`PLANNER_SUMMARY ${JSON.stringify({ operator: args.operator, patterns: plannerStats.patterns, trips: plannerStats.trips, services: plannerStats.services, stops: plannerStats.stops, indexBytes: plannerBytes, out: plannerPath })}`);
   } finally {
     if (tempZip) { try { await unlink(tempZip); } catch { /* best effort */ } }
   }
@@ -647,4 +948,4 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err) => { console.error('build-index failed:', err && err.message || err); process.exit(1); });
 }
 
-export { buildIndex, thinShape, parseCsvRecord, findEocd, parseCentralDirectory };
+export { buildIndex, thinShape, parseCsvRecord, findEocd, parseCentralDirectory, gtfsTimeToSec, gtfsDateToInt };
