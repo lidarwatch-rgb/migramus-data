@@ -100,29 +100,38 @@ export function decodeProtobufFields(buf) {
 // exported from _worker.js, binding env.WALTTI_VEHICLES). The main
 // worker asks it for /vehicles?bbox=… per map viewport.
 //
-// ALWAYS WARM (changed 2026-12-17): the DO keeps its broker
-// connection and subscriptions to ALL ~20 feeds alive around the
-// clock, so the first answer for any Waltti city already holds
-// live buses — the Swedish map never cold-starts, and the owner
-// requires the Finnish one to be just as fast. The first design
-// subscribed only to feeds somebody was looking at (per-feed
-// interest, expiring 120 s after the last query); a cold city
-// then needed ~6 s of connect + subscribe + first positions
-// while the map already showed "no vehicles". The cost of
-// always-warm is a permanently connected DO; the mitigations are
-// structural, not behavioural: the DO does work only when the
-// broker delivers a message or a query arrives (no busy timers —
-// a 5-minute alarm heartbeat merely reconnects/resubscribes if
-// the socket dropped, and prunes the cache), and MQTT keepalive
-// pings ride on broker traffic (see WalttiMqttSession
-// .handleBytes) instead of a fast timer. The WebSocket
+// ON DEMAND (the free variant, chosen 2026-12-17): the DO
+// subscribes ONLY to feeds covering areas somebody is actually
+// viewing, and lets each subscription lapse WALTTI_IDLE_MS after
+// the last query that asked for its area; with nothing wanted it
+// disconnects and stands down completely. The earlier always-warm
+// design (all ~20 feeds subscribed around the clock) was
+// live-proven impossible on the free plan: incoming WebSocket
+// messages bill as Durable Object requests (20:1), the feeds
+// together deliver ~350 msg/s, and the free tier's 100k daily DO
+// requests were gone in ~84 minutes — the DO then refused every
+// request until the 00:00 UTC reset. On demand, the same quota
+// covers real viewing with wide headroom: a single feed runs
+// ~5–100 msg/s (≈0.25–5 billed requests/s), a viewing session
+// lasts minutes, and the idle tail is capped by WALTTI_IDLE_MS.
+// The accepted price is a cold start: a city nobody has viewed
+// lately needs ~6 s of connect + subscribe + first positions
+// while the map already shows its other sources — the client's
+// 1.5 s fast-start polls pick the buses up as they land, and a
+// cold answer is always an honest empty, never stale or invented
+// data. The wake hint is the query itself: every /vehicles?bbox=…
+// call names the area being viewed, so the protocol never
+// changed. MQTT keepalive pings ride on broker traffic (see
+// WalttiMqttSession.handleBytes) and the one-minute alarm (armed
+// only while feeds are wanted) covers quiet wires, dead-socket
+// detection, interest expiry and reconnect after backoff — no
+// busy timers, and an idle DO burns zero quota. The WebSocket
 // hibernation API cannot help here: it covers sockets a DO
 // ACCEPTS, not this outbound client connection. If the DO is
-// evicted anyway, its stored alarm wakes it within one heartbeat
-// and it resubscribes — self-healing, and the 120 s freshness
-// window below means such a gap shows as "no vehicles", never
-// as stale buses. Positions are never cached beyond their
-// freshness window or fabricated.
+// evicted, its in-memory interest is lost; the next query
+// re-registers and reconnects — the same cold start by another
+// name. Positions are never cached beyond their freshness window
+// or fabricated.
 //
 // Honesty rules (same as every Migrabot source): positions are the
 // feed's real GPS (positionEstimated:false), a position older than
@@ -136,7 +145,8 @@ export function decodeProtobufFields(buf) {
 
 export const WALTTI_MQTT_URL = 'wss://mqtt.digitransit.fi/';
 export const WALTTI_MAX_AGE_MS = 120_000; // drop positions older than ~2 min
-export const WALTTI_HEARTBEAT_MS = 300_000; // DO alarm heartbeat: heal the socket, prune the cache
+export const WALTTI_IDLE_MS = 180_000; // a feed's subscription lapses 3 min after the last query for its area
+export const WALTTI_TICK_MS = 60_000; // while any feed is wanted, the DO alarm wakes every minute (session upkeep + interest expiry); nothing wanted → no alarm at all
 const MQTT_KEEPALIVE_SEC = 30; // Digitransit docs: keepalive < 60 s, retry ~30 s
 const MQTT_RECONNECT_BACKOFF_MS = 30_000;
 
@@ -603,13 +613,20 @@ function walttiWebSocketTransport(url) {
 
 // ---------- Durable Object ----------
 // One global instance ('waltti-global') holds the broker
-// connection and the position cache. It is ALWAYS WARM: the
-// session's interest is permanently every feed, the alarm
-// heartbeat (WALTTI_HEARTBEAT_MS) keeps the socket healed, and
-// queries only read the cache — they never gate the connection,
-// so a cold city is a concept that no longer exists here.
-const WALTTI_ALL_FEED_IDS = WALTTI_FEEDS.map(f => f.id);
-
+// connection and the position cache. It is ON DEMAND (the free
+// variant, see the header): a /vehicles query registers interest
+// in the feeds covering the requested bbox — the bbox IS the
+// wake hint, so the query protocol never changed — and each feed
+// stays subscribed until WALTTI_IDLE_MS after the last query that
+// asked for its area. While at least one feed is wanted, a
+// one-minute alarm runs session upkeep and interest expiry; when
+// nothing is wanted the session disconnects and NO alarm is
+// armed, so an idle DO costs zero requests. A cold area's first
+// answer is honestly empty (the app serves its other sources and
+// the client's fast-start polls pick the buses up within
+// seconds once the feed lands). If the DO is evicted, in-memory
+// interest is lost with it; the next query re-registers and
+// reconnects — the same cold start by another name.
 export class WalttiVehiclesDO {
   constructor(state, env) {
     this.state = state;
@@ -620,31 +637,81 @@ export class WalttiVehiclesDO {
       url: this.env.WALTTI_MQTT_URL || WALTTI_MQTT_URL,
       transportFactory: this.env.WALTTI_TRANSPORT_FACTORY || walttiWebSocketTransport,
     });
+    this.interest = new Map(); // feedId -> ms of the last query that asked for its area
+    this.nextAlarmAt = 0; // ms the armed alarm is due (in-memory mirror; avoids a storage write per query)
+    this.stats = { startedAt: Date.now(), fetches: 0, alarms: 0 };
   }
-  // Keep the broker session wanted-alive and the heartbeat
-  // armed. Called on every query and derived from the alarm;
-  // idempotent and cheap when everything is already running.
-  async ensureWarm(nowMs = Date.now()) {
-    this.session.setInterest(WALTTI_ALL_FEED_IDS, nowMs);
-    await this.ensureAlarm();
+  // Feeds still inside their idle window; expired entries are
+  // dropped as a side effect.
+  wantedFeeds(nowMs) {
+    const out = [];
+    for (const [id, seen] of this.interest) {
+      if (nowMs - seen <= WALTTI_IDLE_MS) out.push(id);
+      else this.interest.delete(id);
+    }
+    return out;
   }
-  async ensureAlarm() {
+  // Point the session at the currently wanted set: subscribes
+  // new feeds, unsubscribes lapsed ones, and disconnects entirely
+  // when nothing is wanted.
+  applyInterest(nowMs) {
+    this.session.setInterest(this.wantedFeeds(nowMs), nowMs);
+  }
+  // Register that someone is looking at an area: its feeds stay
+  // subscribed for WALTTI_IDLE_MS from this call.
+  async noteInterest(feedIds, nowMs) {
+    for (const id of feedIds) {
+      if (walttiFeedById(id)) this.interest.set(id, nowMs);
+    }
+    this.applyInterest(nowMs);
+    await this.armAlarm(nowMs);
+  }
+  // Keep a one-minute alarm armed while anything is wanted. The
+  // in-memory mirror keeps this from becoming a storage write on
+  // every map poll; an eviction resets the mirror, and the next
+  // query (or a surviving persisted alarm) re-arms.
+  async armAlarm(nowMs) {
+    if (!this.interest.size) return; // nothing wanted — stand down completely
+    if (this.nextAlarmAt > nowMs && this.nextAlarmAt <= nowMs + WALTTI_TICK_MS) return;
     try {
-      const cur = await this.state.storage.getAlarm();
-      if (cur == null) await this.state.storage.setAlarm(Date.now() + WALTTI_HEARTBEAT_MS);
+      await this.state.storage.setAlarm(nowMs + WALTTI_TICK_MS);
+      this.nextAlarmAt = nowMs + WALTTI_TICK_MS;
     } catch (e) { /* alarms are best-effort; queries still work */ }
+  }
+  // Approximate billed Durable Object requests since this
+  // instance woke: fetches and alarms count 1:1, incoming
+  // WebSocket messages are billed 20:1 by the platform.
+  // In-memory counters — an eviction resets them, so read them
+  // as a floor, not an account statement.
+  usage() {
+    const messages = this.session.messagesReceived;
+    return {
+      since: new Date(this.stats.startedAt).toISOString(),
+      fetches: this.stats.fetches,
+      alarms: this.stats.alarms,
+      wsMessages: messages,
+      approxBilledRequests: this.stats.fetches + this.stats.alarms + Math.ceil(messages / 20),
+    };
   }
   async fetch(request) {
     const url = new URL(request.url);
     const now = Date.now();
+    this.stats.fetches++;
     if (url.pathname === '/vehicles') {
       const parts = String(url.searchParams.get('bbox') || '').split(',').map(Number);
       const bbox = parts.length === 4 && parts.every(Number.isFinite) ? parts : null;
-      await this.ensureWarm(now);
+      // The bbox is the wake hint: register interest in the feeds
+      // it touches BEFORE answering, so this answer's `feeds`
+      // names what is being warmed even when the cache is still
+      // cold for them.
+      const feeds = bbox ? walttiFeedsForBbox(bbox).map(f => f.id) : [];
+      await this.noteInterest(feeds, now);
+      const st = this.session.status();
       return new Response(JSON.stringify({
         vehicles: this.cache.query(bbox, now),
         connected: this.session.connected,
-        feeds: this.session.status().feeds,
+        feeds: st.feeds,
+        subscribed: st.subscribed,
         cached: this.cache.size(),
       }), { headers: { 'Content-Type': 'application/json' } });
     }
@@ -652,21 +719,34 @@ export class WalttiVehiclesDO {
       return new Response(JSON.stringify({
         session: this.session.status(),
         cached: this.cache.size(),
+        interest: [...this.interest.entries()].map(([feed, seen]) => ({
+          feed, lastQuerySecAgo: Math.max(0, Math.round((now - seen) / 1000)),
+        })),
+        usage: this.usage(),
       }), { headers: { 'Content-Type': 'application/json' } });
     }
     return new Response('Not found', { status: 404 });
   }
-  // The heartbeat: prune aged positions, re-assert the full
-  // subscription set, run session maintenance (dead-connection
-  // detection, reconnect after backoff), and ALWAYS re-arm —
-  // unlike the interest-era alarm, this one never stands down,
-  // which is exactly what keeps every Waltti city warm.
+  // The upkeep tick, armed only while at least one feed is
+  // wanted: prune aged positions, expire lapsed interest (which
+  // unsubscribes those feeds, and disconnects when none remain),
+  // run session maintenance (keepalive, dead-connection
+  // detection, reconnect after backoff), then re-arm — or stand
+  // down completely when nothing is wanted, so an idle DO burns
+  // no quota at all.
   async alarm() {
     const now = Date.now();
+    this.stats.alarms++;
+    this.nextAlarmAt = 0;
     this.cache.prune(now);
-    this.session.setInterest(WALTTI_ALL_FEED_IDS, now);
+    this.applyInterest(now);
     this.session.tick(now);
-    try { await this.state.storage.setAlarm(now + WALTTI_HEARTBEAT_MS); } catch (e) { /* best-effort */ }
+    if (this.interest.size) {
+      try {
+        await this.state.storage.setAlarm(now + WALTTI_TICK_MS);
+        this.nextAlarmAt = now + WALTTI_TICK_MS;
+      } catch (e) { /* best-effort */ }
+    }
   }
 }
 
