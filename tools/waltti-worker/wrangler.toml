@@ -1,0 +1,11 @@
+name = "waltti-do"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+[[durable_objects.bindings]]
+name = "WALTTI_VEHICLES"
+class_name = "WalttiVehiclesDO"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["WalttiVehiclesDO"]
