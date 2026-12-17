@@ -672,9 +672,27 @@ export class WalttiVehiclesDO {
 
 // ---------- standalone host stub (added for this Worker only) ----------
 // The Pages project reaches the class through its WALTTI_VEHICLES
-// Durable Object binding; this fetch handler never serves traffic.
+// Durable Object binding. This fetch handler additionally exposes
+// the DO's own /status and /vehicles surfaces on the worker's
+// public URL (added 2026-12-17, v101 diagnosis: the migramus side
+// swallows every Waltti error, so there was NO way to tell a dead
+// DO from a broken binding from outside). Read-only: both routes
+// only forward to the one global DO instance.
 export default {
-  fetch() {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === '/status' || url.pathname === '/vehicles') {
+      try {
+        const ns = env && env.WALTTI_VEHICLES;
+        if (!ns) return new Response('{"error":"WALTTI_VEHICLES binding missing on waltti-do"}', { status: 500, headers: { 'Content-Type': 'application/json' } });
+        const stub = typeof ns.getByName === 'function'
+          ? ns.getByName('waltti-global')
+          : ns.get(ns.idFromName('waltti-global'));
+        return await stub.fetch(request);
+      } catch (e) {
+        return new Response(JSON.stringify({ error: String((e && e.message) || e) }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
     return new Response('waltti-do ok', {
       headers: { 'Content-Type': 'text/plain; charset=utf-8' },
     });
