@@ -1,0 +1,81 @@
+# Build Finland planner datasets — the Migrabot FI nightly.
+#
+# WHY NIGHTLY (unlike build-indexes.yml): the Sweden indexes are
+# fed by Trafiklab's GTFS Regional static dataset, which is
+# Bronze-quota'd, so Sweden rebuilds weekly per operator. The
+# Finnish feeds are public and carry no download quota at all:
+# the national GTFS from Fintraffic and the Åland feed from
+# Ålandstrafiken. Finland therefore rebuilds EVERY night.
+#
+# Each run downloads both feeds once, cuts the national feed into
+# the 10 regional planner datasets (tools/fi/pipeline.py), windows
+# HSL to the coming weeks and builds every dataset with the same
+# tools/build-index.mjs the Sweden build uses (tools/fi/finish.py),
+# and commits the refreshed dist/fi-*-planner.json +
+# dist/fi-stops.json back to this repo — only when they changed.
+# The Migrabot app reads those files via their raw URLs.
+#
+# The HSL window is computed from the run date (-2 days .. +22
+# days): the first hand-built window (2026-12-15 .. 2027-01-06)
+# would have expired and taken Helsinki planning dark. The
+# sanity gate (tools/fi/sanity.mjs) fails the run instead of
+# committing if the horizon ever falls below three weeks.
+#
+# Cron is UTC: 02:30 UTC = 04:30 EET / 05:30 EEST — after
+# Fintraffic's nightly feed update either way.
+
+name: Build Finland planner datasets
+
+on:
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-finland
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      FI_HOME: ${{ github.workspace }}/.fi-work
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Download the Finnish feeds (public, no quota)
+        run: |
+          mkdir -p "$FI_HOME"
+          curl -fL --retry 3 --retry-delay 15 \
+            -o "$FI_HOME/finland_gtfs.zip" \
+            "https://mobility.mobility-database.fintraffic.fi/static/finland_gtfs.zip"
+          curl -fL --retry 3 --retry-delay 15 \
+            -o "$FI_HOME/aland_gtfs.zip" \
+            "https://pubtrans.alandstrafiken.ax/GTFS/export/gtfs_latest.zip"
+          ls -l "$FI_HOME"
+      - name: Cut the national feed into regional subsets
+        run: python3 tools/fi/pipeline.py
+      - name: Window HSL and build the planner datasets
+        run: python3 tools/fi/finish.py
+      - name: Stage the refreshed datasets
+        run: cp "$FI_HOME"/dist/fi-*-planner.json "$FI_HOME"/dist/fi-stops.json dist/
+      - name: Sanity-check the staged datasets
+        run: node tools/fi/sanity.mjs
+      - name: Commit refreshed datasets
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add dist/fi-*-planner.json dist/fi-stops.json
+          if git diff --cached --quiet; then
+            echo 'No dataset changes — nothing to commit.'
+          else
+            git commit -m 'chore: refresh Finland planner datasets'
+            git pull --rebase origin main
+            git push
+          fi
