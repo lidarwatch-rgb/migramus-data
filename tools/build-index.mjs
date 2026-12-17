@@ -75,7 +75,7 @@ const OPERATOR_NAMES = {
   orebro: 'Länstrafiken Örebro', vastmanland: 'Västmanland (VL)', dt: 'Dalatrafik',
   xt: 'X-trafik', dintur: 'Din Tur (Västernorrland)', jamtland: 'Länstrafiken Jämtland',
   vasterbotten: 'Länstrafiken Västerbotten', norrbotten: 'Länstrafiken Norrbotten',
-  skelleftea: 'Skellefteåbuss', sj: 'SJ', flixbus: 'Flixbus',
+  skelleftea: 'Skellefteåbuss', sj: 'SJ', flixbus: 'Flixbus', dg: 'Destination Gotland',
 };
 
 // ---------- ZIP reading (ported from gtfsstatic.js) ----------
