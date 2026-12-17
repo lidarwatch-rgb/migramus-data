@@ -1,0 +1,661 @@
+// waltti-worker — standalone Cloudflare Worker hosting the
+// WalttiVehiclesDO Durable Object class for Migrabot.
+//
+// WHY THIS EXISTS: the Migrabot Pages project (Direct Upload) exports
+// WalttiVehiclesDO from its _worker.js, but a Pages upload never runs
+// a Durable Object migration, so the class namespace was never
+// created and the dashboard binding dropdown stays empty. Deploying
+// THIS worker (dashboard code editor) registers the class in the
+// account; the Pages project can then bind to it cross-script as
+// env.WALTTI_VEHICLES — exactly the binding name the Pages worker's
+// digitraffic.js already queries (stub.fetch('/vehicles?bbox=…') on
+// the 'waltti-global' instance).
+//
+// The fetch handler below is a stub: this Worker receives no real
+// traffic. Only the exported class matters.
+//
+// GENERATED FILE — do not edit by hand. Contents, in order:
+//   1. decodeProtobufFields, verbatim from
+//      resrobot-web/functions/adapters/gtfsrt.js (the only import
+//      waltti.js had; inlined here).
+//   2. resrobot-web/functions/adapters/waltti.js, verbatim except
+//      its single import line (satisfied by section 1).
+//   3. An appended default export (the stub fetch handler) — the
+//      only code not present in the app sources.
+
+export function decodeProtobufFields(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const fields = [];
+  let pos = 0;
+  const readVarint = () => {
+    let result = 0n;
+    let shift = 0n;
+    for (;;) {
+      if (pos >= bytes.length) throw new Error('protobuf: truncated varint');
+      const b = bytes[pos++];
+      result |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result;
+      shift += 7n;
+      if (shift > 70n) throw new Error('protobuf: varint too long');
+    }
+  };
+  while (pos < bytes.length) {
+    const tag = readVarint();
+    const field = Number(tag >> 3n);
+    const wire = Number(tag & 7n);
+    if (field === 0) throw new Error('protobuf: field 0 is invalid');
+    if (wire === 0) {
+      fields.push({ field, wire, value: readVarint() });
+    } else if (wire === 1) {
+      if (pos + 8 > bytes.length) throw new Error('protobuf: truncated fixed64');
+      fields.push({ field, wire, value: bytes.subarray(pos, pos + 8), double: view.getFloat64(pos, true) });
+      pos += 8;
+    } else if (wire === 2) {
+      const len = Number(readVarint());
+      if (pos + len > bytes.length) throw new Error('protobuf: truncated length-delimited field');
+      fields.push({ field, wire, value: bytes.subarray(pos, pos + len) });
+      pos += len;
+    } else if (wire === 5) {
+      if (pos + 4 > bytes.length) throw new Error('protobuf: truncated fixed32');
+      fields.push({ field, wire, value: bytes.subarray(pos, pos + 4), float: view.getFloat32(pos, true) });
+      pos += 4;
+    } else {
+      throw new Error(`protobuf: unsupported wire type ${wire}`);
+    }
+  }
+  return fields;
+}
+
+// Waltti city bus positions (Finland) via the Digitransit MQTT broker.
+// Tampere (Nysse), Turku (Föli) and the HSL region already have their
+// own sources in digitraffic.js — this module covers the OTHER
+// Waltti cities whose positions Digitransit republishes keylessly:
+//
+//   broker   mqtt.digitransit.fi — MQTT over secure WebSocket,
+//            wss://mqtt.digitransit.fi/ (port 443, root path),
+//            anonymous, MQTT 3.1.1. (Docs:
+//            digitransit.fi/en/developers/apis/5-realtime-api/
+//            vehicle-positions/digitransit-mqtt/ — the docs table
+//            prints the wss port as "433", evidently a typo for 443;
+//            the /mqtt path is refused by the server, root works.)
+//   topic    /gtfsrt/vp/<feed_id>/<agency_id>/<agency_name>/<mode>/
+//            <route_id>/<direction_id>/<headsign>/<trip_id>/
+//            <next_stop>/<start_time>/<vehicle_id>/<geohash…>/
+//            <short_name>/<color>/
+//   payload  one GTFS-RT FeedMessage (v1.0, DIFFERENTIAL) holding a
+//            single VehiclePosition per message.
+//
+// Live-verified 2026-12-17 from the build sandbox (Node + the codec
+// in this file): ~300 msg/s across the OULU/Lahti/Kuopio/LINKKI
+// feeds, real GPS positions with the VehiclePosition timestamp in
+// protobuf field 5 (the repo's HTTP parser reads field 6, which is
+// congestion_level in these feeds — hence the dedicated parser
+// below). The topic carries what the payload lacks: the public
+// line name (short_name level) and the headsign.
+//
+// ARCHITECTURE — why a Durable Object: a Pages function invocation
+// cannot hold a subscription between requests, so the broker
+// connection lives in ONE Durable Object (class WalttiVehiclesDO,
+// exported from _worker.js, binding env.WALTTI_VEHICLES). The main
+// worker asks it for /vehicles?bbox=… per map viewport; the DO
+// registers per-feed INTEREST from those queries and subscribes
+// only to feeds somebody is actually looking at (each feed is
+// 60–110 msg/s — subscribing to all ~20 around the clock would
+// waste the free plan's Durable Object request budget for nobody's
+// benefit). Interest expires after 120 s without a query; the DO
+// then unsubscribes, disconnects and stops its 30 s alarm. While
+// nobody watches, the layer is simply off — positions are never
+// cached beyond their freshness window or fabricated.
+//
+// Honesty rules (same as every Migrabot source): positions are the
+// feed's real GPS (positionEstimated:false), a position older than
+// WALTTI_MAX_AGE_MS is dropped rather than shown stale, feeds with
+// no data contribute nothing, and Seinäjoki — a Waltti city that is
+// NOT on the broker's feed list — stays timetable-only.
+//
+// The HTTP alternative (data.waltti.fi GTFS-RT) is registration-
+// gated (HTTP 407) and deliberately NOT used: no accounts, no keys.
+
+
+export const WALTTI_MQTT_URL = 'wss://mqtt.digitransit.fi/';
+export const WALTTI_MAX_AGE_MS = 120_000; // drop positions older than ~2 min
+export const WALTTI_INTEREST_TTL_MS = 120_000; // feed interest lifetime after the last query
+const MQTT_KEEPALIVE_SEC = 30; // Digitransit docs: keepalive < 60 s, retry ~30 s
+const MQTT_RECONNECT_BACKOFF_MS = 30_000;
+
+// Waltti feeds on the Digitransit broker (feed list: Digitransit
+// MQTT docs, checked 2026-12-17). tampere and FOLI are deliberately
+// absent — Nysse and Föli SIRI already cover those cities — and so
+// is the digitraffic train feed (Digitraffic HTTP covers trains).
+// bbox = [minLat, maxLat, minLon, maxLon], the feed's approximate
+// area: it only gates WHICH feeds a viewport subscribes to —
+// vehicles are always filtered by their real coordinates.
+export const WALTTI_FEEDS = [
+  { id: 'OULU', name: 'Oulu', bbox: [64.70, 65.35, 24.85, 26.15] },
+  { id: 'LINKKI', name: 'Linkki', bbox: [62.05, 62.50, 25.45, 26.05] },
+  { id: 'Lahti', name: 'Lahti', bbox: [60.80, 61.20, 25.40, 25.90] },
+  { id: 'Kuopio', name: 'Kuopio', bbox: [62.75, 63.10, 27.45, 27.90] },
+  { id: 'Joensuu', name: 'Joensuu', bbox: [62.55, 62.75, 29.65, 29.95] },
+  { id: 'Hameenlinna', name: 'Hämeenlinna', bbox: [60.90, 61.10, 24.35, 24.60] },
+  { id: 'Vaasa', name: 'Vaasa', bbox: [62.90, 63.20, 21.45, 21.80] },
+  { id: 'Mikkeli', name: 'Mikkeli', bbox: [61.60, 61.80, 27.15, 27.40] },
+  { id: 'Pori', name: 'Pori', bbox: [61.40, 61.60, 21.65, 21.95] },
+  { id: 'Kouvola', name: 'Kouvola', bbox: [60.80, 61.00, 26.60, 26.85] },
+  { id: 'Kotka', name: 'Kotka', bbox: [60.40, 60.60, 26.85, 27.10] },
+  { id: 'Rovaniemi', name: 'Rovaniemi', bbox: [66.40, 66.65, 25.60, 25.90] },
+  { id: 'Lappeenranta', name: 'Lappeenranta', bbox: [60.95, 61.15, 28.10, 28.35] },
+  { id: 'Salo', name: 'Salo', bbox: [60.30, 60.50, 23.05, 23.25] },
+  { id: 'Kajaani', name: 'Kajaani', bbox: [64.15, 64.35, 27.60, 27.85] },
+  { id: 'Rauma', name: 'Rauma', bbox: [61.05, 61.25, 21.40, 21.65] },
+  { id: 'VARELY', name: 'Varsinais-Suomi ELY', bbox: [60.15, 61.05, 21.45, 23.55] },
+  { id: 'Harma', name: 'Härmän Liikenne', bbox: [62.85, 63.35, 22.85, 23.45] },
+  { id: 'Korsisaari', name: 'Korsisaari', bbox: [60.35, 60.65, 24.65, 25.05] },
+  { id: 'IngvesSvanback', name: 'Ingves & Svanbäck', bbox: [62.65, 63.15, 22.45, 23.25] },
+];
+
+function walttiBoxesTouch(a, b) {
+  return a[0] <= b[1] && a[1] >= b[0] && a[2] <= b[3] && a[3] >= b[2];
+}
+function walttiInBbox(lat, lon, bbox) {
+  return lat >= bbox[0] && lat <= bbox[1] && lon >= bbox[2] && lon <= bbox[3];
+}
+
+export function walttiFeedById(id) {
+  return WALTTI_FEEDS.find(f => f.id === id) || null;
+}
+export function walttiFeedsForBbox(bbox) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return [];
+  return WALTTI_FEEDS.filter(f => walttiBoxesTouch(bbox, f.bbox));
+}
+
+// ---------- topic parsing ----------
+// /gtfsrt/vp/<feed>/<agency_id>/<agency_name>/<mode>/<route_id>/
+// <direction_id>/<headsign>/<trip_id>/<next_stop>/<start_time>/
+// <vehicle_id>/<geohash head>/<deg1>/<deg2>/<deg3>/<short_name>/
+// <color>/ — empty levels are common (agency is usually unset).
+export function parseWalttiTopic(topic) {
+  if (typeof topic !== 'string') return null;
+  const p = topic.split('/');
+  if (p.length < 20 || p[1] !== 'gtfsrt' || p[2] !== 'vp') return null;
+  const feed = p[3] || null;
+  if (!feed) return null;
+  const clean = (s) => (s && s.length ? s : null);
+  return {
+    feed,
+    mode: clean(p[6]),
+    routeId: clean(p[7]),
+    directionId: clean(p[8]),
+    headsign: clean(p[9]),
+    tripId: clean(p[10]),
+    nextStop: clean(p[11]),
+    startTime: clean(p[12]),
+    vehicleId: clean(p[13]),
+    shortName: clean(p[18]),
+    color: clean(p[19]),
+  };
+}
+
+// ---------- GTFS-RT message parsing ----------
+// FeedMessage → entity(2) → vehicle(4). VehiclePosition fields:
+// trip=1, position=2, timestamp=5, stop_id=7, vehicle=8.
+// TripDescriptor: trip_id=1, start_time=2, route_id=5,
+// direction_id=6. VehicleDescriptor: id=1, label=2 (in these feeds
+// the label carries the headsign, not a vehicle name), plate=3.
+function wSub(fields, n) {
+  const f = fields.find(x => x.field === n && x.wire === 2);
+  return f ? decodeProtobufFields(f.value) : null;
+}
+function wStr(fields, n) {
+  const f = fields.find(x => x.field === n && x.wire === 2);
+  return f ? new TextDecoder('utf-8').decode(f.value) : null;
+}
+function wFloat(fields, n) {
+  const f = fields.find(x => x.field === n && x.wire === 5);
+  return f ? f.float : null;
+}
+function wVarint(fields, n) {
+  const f = fields.find(x => x.field === n && x.wire === 0);
+  return f ? Number(f.value) : null;
+}
+
+const WALTTI_MODE_MAP = { BUS: 'bus', TRAM: 'tram', RAIL: 'train', FERRY: 'ferry' };
+
+export function parseWalttiVehicleMessage(topic, buf) {
+  const t = parseWalttiTopic(topic);
+  if (!t) return null;
+  let feedFields;
+  try { feedFields = decodeProtobufFields(buf); } catch (e) { return null; }
+  const header = wSub(feedFields, 1);
+  const headerTs = header ? wVarint(header, 3) : null;
+  const entity = feedFields.find(x => x.field === 2 && x.wire === 2);
+  if (!entity) return null;
+  let entityFields;
+  try { entityFields = decodeProtobufFields(entity.value); } catch (e) { return null; }
+  const vp = wSub(entityFields, 4);
+  if (!vp) return null;
+  const pos = wSub(vp, 2);
+  if (!pos) return null;
+  const lat = wFloat(pos, 1);
+  const lon = wFloat(pos, 2);
+  if (lat == null || lon == null || (lat === 0 && lon === 0)) return null;
+  const trip = wSub(vp, 1);
+  const desc = wSub(vp, 8);
+  const feedMeta = walttiFeedById(t.feed);
+  const vehicleId = (desc ? wStr(desc, 1) : null) || t.vehicleId || wStr(entityFields, 1);
+  if (!vehicleId) return null;
+  const tsSec = wVarint(vp, 5) ?? headerTs;
+  const speedMs = wFloat(pos, 5);
+  return {
+    id: `waltti-${t.feed}-${vehicleId}`,
+    mode: WALTTI_MODE_MAP[String(t.mode || '').toUpperCase()] || 'bus',
+    modeResolved: true,
+    lat, lon,
+    bearing: wFloat(pos, 3),
+    speedKmh: speedMs == null ? null : Math.round(speedMs * 3.6),
+    routeName: t.shortName || t.routeId || (trip ? wStr(trip, 5) : null),
+    routeId: t.routeId || (trip ? wStr(trip, 5) : null),
+    line: null,
+    operator: feedMeta ? feedMeta.name : t.feed,
+    vehicleLabel: (desc ? wStr(desc, 3) : null) || vehicleId,
+    fromName: null,
+    toName: t.headsign || (desc ? wStr(desc, 2) : null),
+    tripId: t.tripId || (trip ? wStr(trip, 1) : null),
+    nextStop: wStr(vp, 7) || t.nextStop,
+    updatedAt: tsSec ? new Date(tsSec * 1000).toISOString() : null,
+    positionEstimated: false,
+    source: 'Waltti',
+  };
+}
+
+// ---------- position cache ----------
+// Latest position per vehicle id. A position is served only while
+// its own feed timestamp is younger than WALTTI_MAX_AGE_MS — the
+// map never shows a stale Waltti bus as if it were live.
+export function createWalttiCache() {
+  const byId = new Map(); // id -> vehicle
+  const tsOf = (v) => {
+    const t = v && v.updatedAt ? Date.parse(v.updatedAt) : NaN;
+    return Number.isFinite(t) ? t : null;
+  };
+  return {
+    ingest(vehicle, nowMs = Date.now()) {
+      if (!vehicle || !vehicle.id) return false;
+      const ts = tsOf(vehicle);
+      // A position whose own timestamp is already too old (or
+      // missing) never enters the cache — no stale data, ever.
+      if (ts == null || nowMs - ts > WALTTI_MAX_AGE_MS) return false;
+      const prev = byId.get(vehicle.id);
+      if (prev && tsOf(prev) > ts) return false; // out-of-order update
+      byId.set(vehicle.id, vehicle);
+      return true;
+    },
+    query(bbox, nowMs = Date.now()) {
+      const out = [];
+      for (const v of byId.values()) {
+        const ts = tsOf(v);
+        if (ts == null || nowMs - ts > WALTTI_MAX_AGE_MS) continue;
+        if (bbox && !walttiInBbox(v.lat, v.lon, bbox)) continue;
+        out.push(v);
+      }
+      return out;
+    },
+    prune(nowMs = Date.now()) {
+      for (const [id, v] of byId) {
+        const ts = tsOf(v);
+        if (ts == null || nowMs - ts > WALTTI_MAX_AGE_MS) byId.delete(id);
+      }
+    },
+    size() { return byId.size; },
+    clear() { byId.clear(); },
+  };
+}
+
+// ---------- MQTT 3.1.1 client codec (subset, over WebSocket) ----------
+// Only what a subscriber needs: CONNECT, SUBSCRIBE, UNSUBSCRIBE,
+// PINGREQ, DISCONNECT out; CONNACK, SUBACK, UNSUBACK, PUBLISH,
+// PINGRESP in. One MQTT packet per WebSocket message on the wire
+// out; the decoder tolerates packets split/coalesced by the stream.
+function mqttRemainingLength(n) {
+  const out = [];
+  do {
+    let b = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) b |= 0x80;
+    out.push(b);
+  } while (n > 0);
+  return out;
+}
+function mqttUtf8(s) {
+  const bytes = new TextEncoder().encode(String(s));
+  return [(bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes];
+}
+function mqttPacket(headerByte, body) {
+  return new Uint8Array([headerByte, ...mqttRemainingLength(body.length), ...body]);
+}
+
+export function mqttEncodeConnect({ clientId, keepaliveSec = MQTT_KEEPALIVE_SEC }) {
+  const body = [
+    ...mqttUtf8('MQTT'), 4, 0x02, // protocol, level 4, clean session
+    (keepaliveSec >> 8) & 0xff, keepaliveSec & 0xff,
+    ...mqttUtf8(clientId),
+  ];
+  return mqttPacket(0x10, body);
+}
+export function mqttEncodeSubscribe(packetId, topics) {
+  const body = [(packetId >> 8) & 0xff, packetId & 0xff];
+  for (const topic of topics) body.push(...mqttUtf8(topic), 0); // QoS 0
+  return mqttPacket(0x82, body);
+}
+export function mqttEncodeUnsubscribe(packetId, topics) {
+  const body = [(packetId >> 8) & 0xff, packetId & 0xff];
+  for (const topic of topics) body.push(...mqttUtf8(topic));
+  return mqttPacket(0xa2, body);
+}
+export function mqttEncodePingreq() { return new Uint8Array([0xc0, 0x00]); }
+export function mqttEncodeDisconnect() { return new Uint8Array([0xe0, 0x00]); }
+
+export class MqttDecoder {
+  constructor() { this.buf = new Uint8Array(0); }
+  push(chunk) {
+    if (chunk && chunk.length) {
+      const merged = new Uint8Array(this.buf.length + chunk.length);
+      merged.set(this.buf, 0);
+      merged.set(chunk, this.buf.length);
+      this.buf = merged;
+    }
+    const packets = [];
+    for (;;) {
+      const packet = this.tryParse();
+      if (!packet) break;
+      packets.push(packet);
+    }
+    return packets;
+  }
+  tryParse() {
+    const b = this.buf;
+    if (b.length < 2) return null;
+    let pos = 1;
+    let remaining = 0;
+    let multiplier = 1;
+    for (;;) {
+      if (pos >= b.length) return null;
+      const byte = b[pos++];
+      remaining += (byte & 0x7f) * multiplier;
+      if ((byte & 0x80) === 0) break;
+      multiplier *= 128;
+      if (multiplier > 128 * 128 * 128) throw new Error('mqtt: remaining length overflow');
+    }
+    if (b.length < pos + remaining) return null;
+    const headerByte = b[0];
+    const body = b.subarray(pos, pos + remaining);
+    this.buf = b.subarray(pos + remaining);
+    const type = headerByte >> 4;
+    if (type === 2) { // CONNACK
+      return { type: 'connack', sessionPresent: Boolean(body[0] & 1), returnCode: body[1] };
+    }
+    if (type === 3) { // PUBLISH
+      if (body.length < 2) return { type: 'other', packetType: type };
+      const qos = (headerByte >> 1) & 3;
+      const topicLen = (body[0] << 8) | body[1];
+      const topic = new TextDecoder('utf-8').decode(body.subarray(2, 2 + topicLen));
+      let off = 2 + topicLen;
+      if (qos > 0) off += 2; // packet id
+      return { type: 'publish', topic, payload: body.slice(off), qos, retain: Boolean(headerByte & 1) };
+    }
+    if (type === 9) return { type: 'suback', packetId: (body[0] << 8) | body[1], granted: [...body.subarray(2)] };
+    if (type === 11) return { type: 'unsuback', packetId: (body[0] << 8) | body[1] };
+    if (type === 13) return { type: 'pingresp' };
+    return { type: 'other', packetType: type };
+  }
+}
+
+// ---------- MQTT session over an injected transport ----------
+// Transport contract (the Durable Object wraps a real WebSocket in
+// one; tests inject a fake):
+//   { send(Uint8Array), close(), setHandlers({ onOpen, onBytes, onClose }) }
+export class WalttiMqttSession {
+  constructor({ transportFactory, cache, clientId, url = WALTTI_MQTT_URL, keepaliveSec = MQTT_KEEPALIVE_SEC }) {
+    this.transportFactory = transportFactory;
+    this.cache = cache;
+    this.clientId = clientId || ('migrabot-' + Math.random().toString(36).slice(2, 10));
+    this.url = url;
+    this.keepaliveSec = keepaliveSec;
+    this.state = 'idle'; // idle | connecting | connected
+    this.transport = null;
+    this.decoder = null;
+    this.interest = new Set(); // feed ids wanted
+    this.subscribed = new Set(); // feed ids with a live subscription
+    this.packetId = 0;
+    this.connectStartedAt = 0;
+    this.lastSentAt = 0;
+    this.lastReceivedAt = 0;
+    this.nextConnectAt = 0; // reconnect backoff deadline (ms)
+    this.messagesReceived = 0;
+    this.lastError = null;
+  }
+  get connected() { return this.state === 'connected'; }
+  topicFor(feedId) { return `/gtfsrt/vp/${feedId}/#`; }
+  nextPacketId() { this.packetId = (this.packetId % 65535) + 1; return this.packetId; }
+  send(bytes, nowMs) {
+    if (!this.transport) return;
+    this.transport.send(bytes);
+    this.lastSentAt = nowMs != null ? nowMs : Date.now();
+  }
+  ensureConnected(nowMs = Date.now()) {
+    if (this.state !== 'idle') return;
+    if (nowMs < this.nextConnectAt) return; // backoff — docs: retry ~30 s, never hammer
+    if (!this.interest.size) return; // nobody is watching — stay off
+    let transport;
+    try {
+      transport = this.transportFactory(this.url);
+    } catch (e) {
+      this.lastError = String((e && e.message) || e);
+      this.nextConnectAt = nowMs + MQTT_RECONNECT_BACKOFF_MS;
+      return;
+    }
+    this.transport = transport;
+    this.decoder = new MqttDecoder();
+    this.state = 'connecting';
+    this.connectStartedAt = nowMs;
+    transport.setHandlers({
+      onOpen: () => {
+        try { this.send(mqttEncodeConnect({ clientId: this.clientId, keepaliveSec: this.keepaliveSec })); }
+        catch (e) { this.handleDrop(Date.now()); }
+      },
+      onBytes: (bytes) => this.handleBytes(bytes),
+      onClose: () => this.handleDrop(Date.now()),
+    });
+  }
+  handleBytes(bytes) {
+    const now = Date.now();
+    this.lastReceivedAt = now;
+    let packets;
+    try { packets = this.decoder.push(bytes); } catch (e) { this.handleDrop(now); return; }
+    for (const p of packets) {
+      if (p.type === 'connack') {
+        if (p.returnCode !== 0) {
+          this.lastError = `mqtt connack returnCode ${p.returnCode}`;
+          this.handleDrop(now);
+          return;
+        }
+        this.state = 'connected';
+        this.syncSubscriptions(now);
+      } else if (p.type === 'publish') {
+        this.messagesReceived++;
+        const vehicle = parseWalttiVehicleMessage(p.topic, p.payload);
+        if (vehicle) this.cache.ingest(vehicle, now);
+      }
+    }
+  }
+  syncSubscriptions(nowMs = Date.now()) {
+    if (this.state !== 'connected') return;
+    const want = [...this.interest].filter(id => !this.subscribed.has(id));
+    const drop = [...this.subscribed].filter(id => !this.interest.has(id));
+    if (want.length) {
+      this.send(mqttEncodeSubscribe(this.nextPacketId(), want.map(id => this.topicFor(id))), nowMs);
+      for (const id of want) this.subscribed.add(id);
+    }
+    if (drop.length) {
+      this.send(mqttEncodeUnsubscribe(this.nextPacketId(), drop.map(id => this.topicFor(id))), nowMs);
+      for (const id of drop) this.subscribed.delete(id);
+    }
+  }
+  setInterest(feedIds, nowMs = Date.now()) {
+    this.interest = new Set(feedIds);
+    if (this.state === 'connected') this.syncSubscriptions(nowMs);
+    if (!this.interest.size) this.disconnect();
+    else this.ensureConnected(nowMs);
+  }
+  // Periodic maintenance, driven by the Durable Object's alarm:
+  // keepalive ping when the wire has been quiet, dead-connection
+  // detection, and reconnect after backoff.
+  tick(nowMs = Date.now()) {
+    if (this.state === 'connected') {
+      if (nowMs - this.lastReceivedAt > this.keepaliveSec * 1500) {
+        this.handleDrop(nowMs); // broker went silent past 1.5× keepalive — treat as dead
+        return;
+      }
+      if (nowMs - this.lastSentAt >= (this.keepaliveSec - 5) * 1000) {
+        try { this.send(mqttEncodePingreq(), nowMs); } catch (e) { this.handleDrop(nowMs); }
+      }
+    } else if (this.state === 'connecting') {
+      if (nowMs - this.connectStartedAt > 20_000) this.handleDrop(nowMs); // socket never opened
+    } else if (this.state === 'idle') {
+      this.ensureConnected(nowMs);
+    }
+  }
+  handleDrop(nowMs) {
+    const t = this.transport;
+    this.transport = null;
+    this.decoder = null;
+    this.state = 'idle';
+    this.subscribed.clear();
+    this.nextConnectAt = nowMs + MQTT_RECONNECT_BACKOFF_MS;
+    if (t) { try { t.close(); } catch (e) { /* already gone */ } }
+  }
+  disconnect() {
+    if (this.transport && this.state === 'connected') {
+      try { this.send(mqttEncodeDisconnect()); } catch (e) { /* closing anyway */ }
+    }
+    const t = this.transport;
+    this.transport = null;
+    this.decoder = null;
+    this.state = 'idle';
+    this.subscribed.clear();
+    this.nextConnectAt = 0; // a deliberate idle stop is not a failure — reconnect at once when interest returns
+    if (t) { try { t.close(); } catch (e) { /* already gone */ } }
+  }
+  status() {
+    return {
+      state: this.state,
+      feeds: [...this.interest],
+      subscribed: [...this.subscribed],
+      messagesReceived: this.messagesReceived,
+      lastError: this.lastError,
+    };
+  }
+}
+
+// ---------- Durable Object ----------
+// One global instance ('waltti-global') holds the broker
+// connection and the position cache. The main worker queries it
+// per map viewport; queries also register feed interest, so the
+// broker subscription follows what users actually look at.
+function walttiWebSocketTransport(url) {
+  const ws = new WebSocket(url, 'mqtt');
+  ws.binaryType = 'arraybuffer';
+  return {
+    send(bytes) { ws.send(bytes); },
+    close() { try { ws.close(); } catch (e) { /* already closed */ } },
+    setHandlers({ onOpen, onBytes, onClose }) {
+      ws.addEventListener('open', () => onOpen());
+      ws.addEventListener('message', (ev) => {
+        if (ev.data instanceof ArrayBuffer) onBytes(new Uint8Array(ev.data));
+        else if (ev.data && typeof ev.data.arrayBuffer === 'function') {
+          ev.data.arrayBuffer().then(b => onBytes(new Uint8Array(b))).catch(() => {});
+        }
+      });
+      ws.addEventListener('close', () => onClose());
+      ws.addEventListener('error', () => onClose());
+    },
+  };
+}
+
+export class WalttiVehiclesDO {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env || {};
+    this.cache = createWalttiCache();
+    this.interest = new Map(); // feedId -> last query time (ms)
+    this.session = new WalttiMqttSession({
+      cache: this.cache,
+      url: this.env.WALTTI_MQTT_URL || WALTTI_MQTT_URL,
+      transportFactory: this.env.WALTTI_TRANSPORT_FACTORY || walttiWebSocketTransport,
+    });
+  }
+  activeFeeds(nowMs) {
+    const out = [];
+    for (const [id, at] of this.interest) {
+      if (nowMs - at <= WALTTI_INTEREST_TTL_MS) out.push(id);
+      else this.interest.delete(id);
+    }
+    return out;
+  }
+  async ensureAlarm() {
+    try {
+      const cur = await this.state.storage.getAlarm();
+      if (cur == null) await this.state.storage.setAlarm(Date.now() + 30_000);
+    } catch (e) { /* alarms are best-effort; queries still work */ }
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    const now = Date.now();
+    if (url.pathname === '/vehicles') {
+      const parts = String(url.searchParams.get('bbox') || '').split(',').map(Number);
+      const bbox = parts.length === 4 && parts.every(Number.isFinite) ? parts : null;
+      if (bbox) {
+        for (const f of walttiFeedsForBbox(bbox)) this.interest.set(f.id, now);
+      }
+      this.session.setInterest(this.activeFeeds(now), now);
+      await this.ensureAlarm();
+      return new Response(JSON.stringify({
+        vehicles: this.cache.query(bbox, now),
+        connected: this.session.connected,
+        feeds: this.session.status().feeds,
+        cached: this.cache.size(),
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.pathname === '/status') {
+      return new Response(JSON.stringify({
+        session: this.session.status(),
+        cached: this.cache.size(),
+        interest: [...this.interest.keys()],
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('Not found', { status: 404 });
+  }
+  async alarm() {
+    const now = Date.now();
+    this.cache.prune(now);
+    const active = this.activeFeeds(now);
+    if (!active.length) {
+      this.session.setInterest([], now); // disconnects; no new alarm — the DO sleeps until the next query
+      return;
+    }
+    this.session.setInterest(active, now);
+    this.session.tick(now);
+    try { await this.state.storage.setAlarm(now + 30_000); } catch (e) { /* best-effort */ }
+  }
+}
+
+// ---------- standalone host stub (added for this Worker only) ----------
+// The Pages project reaches the class through its WALTTI_VEHICLES
+// Durable Object binding; this fetch handler never serves traffic.
+export default {
+  fetch() {
+    return new Response('waltti-do ok', {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  },
+};
