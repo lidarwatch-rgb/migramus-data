@@ -8,4 +8,4 @@ class_name = "WalttiVehiclesDO"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["WalttiVehiclesDO"]
+new_sqlite_classes = ["WalttiVehiclesDO"]
