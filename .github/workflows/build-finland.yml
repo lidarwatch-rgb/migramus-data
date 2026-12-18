@@ -11,9 +11,15 @@
 # the 10 regional planner datasets (tools/fi/pipeline.py), windows
 # HSL to the coming weeks and builds every dataset with the same
 # tools/build-index.mjs the Sweden build uses (tools/fi/finish.py),
-# and commits the refreshed dist/fi-*-planner.json +
-# dist/fi-stops.json back to this repo — only when they changed.
-# The Migrabot app reads those files via their raw URLs.
+# and commits the refreshed dist/fi-*.json back to this repo —
+# only when they changed. The Reskoll app reads those files via
+# their raw URLs. Since v128 the publish set is ALL the built FI
+# files: the planner datasets, fi-stops.json, the trip indexes
+# and the stop-route indexes (fi-<group>.json) the map's route
+# lines and /api/stop-routes resolve against — finish.py has
+# always built them; v128's fix is that they are now staged and
+# committed too, so the published indexes stay as fresh as the
+# planner data instead of frozen at the first hand publish.
 #
 # The HSL window is computed from the run date (-2 days .. +22
 # days): the first hand-built window (2026-12-15 .. 2027-01-06)
@@ -64,14 +70,14 @@ jobs:
       - name: Window HSL and build the planner datasets
         run: python3 tools/fi/finish.py
       - name: Stage the refreshed datasets
-        run: cp "$FI_HOME"/dist/fi-*-planner.json "$FI_HOME"/dist/fi-stops.json dist/
+        run: cp "$FI_HOME"/dist/fi-*.json dist/
       - name: Sanity-check the staged datasets
         run: node tools/fi/sanity.mjs
       - name: Commit refreshed datasets
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add dist/fi-*-planner.json dist/fi-stops.json
+          git add dist/fi-*.json
           if git diff --cached --quiet; then
             echo 'No dataset changes — nothing to commit.'
           else
