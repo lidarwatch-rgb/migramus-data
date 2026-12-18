@@ -10,13 +10,19 @@ The DO class namespace is created by the `v1` migration in wrangler.toml —
 dashboard editor deploys do not run migrations, which is why this Worker is
 Git-connected.
 
-The DO is ON DEMAND (the free variant, since 2026-12-17): it subscribes only
-to Waltti feeds covering areas actually being viewed and lets each
-subscription lapse 3 minutes after the last query for its area, so the free
-tier's daily Durable Object request quota survives real use. (Always-warm
-burned the 100k/day quota in ~84 minutes — WebSocket messages bill as DO
-requests.) A cold city needs ~6 s to warm; that trade-off is deliberate.
-See the header comment in worker.js for the full design and budget.
+The DO is ON DEMAND with two hard quota caps (since 2026-12-18, after the
+second burn of the free tier's 100k daily Durable Object requests):
+it subscribes only to Waltti feeds covering areas actually being viewed
+and lets each subscription lapse 3 minutes after the last query for its
+area; an interest gate refuses to wake feeds for bboxes larger than
+25 deg² (a country-sized view is answered from the cache but lights
+nothing) and caps each query at 6 feeds; and the broker connection is
+duty-cycled — it samples 15 s per minute and rests in between, serving
+the cache, which divides the billed WebSocket-message volume by four.
+A cold city needs ~6 s to warm; a Waltti position can be up to ~a minute
+older than under continuous reception (still inside the 120 s freshness
+limit, timestamps are the feed's own). See the header comment in
+worker.js (SECOND BURN note) for the measured feed rates and the math.
 
 worker.js is GENERATED — do not edit by hand. After changing
 `resrobot-web/functions/adapters/waltti.js` (or `gtfsrt.js`), regenerate with
