@@ -133,6 +133,45 @@ export function decodeProtobufFields(buf) {
 // name. Positions are never cached beyond their freshness window
 // or fabricated.
 //
+// SECOND BURN (2026-12-18) and the two hard caps it bought:
+// on-demand alone was NOT enough. Real viewing is not "a few
+// minutes per city": the map opens on a Sweden+Finland view, so
+// one traveller's ordinary session names a country-sized bbox,
+// the backend's interest union is a RECTANGLE (two cities viewed
+// within two minutes subscribe everything between and around
+// them), and polls every few seconds keep the 3-minute idle
+// window permanently re-armed. Measured on the broker
+// 2026-12-18: OULU alone runs ~120 msg/s (≈6 billed req/s),
+// three mid feeds ~220 msg/s, all 20 feeds ~695 msg/s
+// (≈35 billed req/s — the whole daily quota in ~48 minutes).
+// The quota died again at 12:44 CET, ~11.7 h after the reset,
+// on well under an hour of wide-area subscription. Two caps now
+// bound the burn no matter who asks (the DO's /vehicles route is
+// public, so the caps live HERE, in the DO, not in callers):
+//   (a) INTEREST GATE — a /vehicles call registers interest
+//       only when its bbox is at most WALTTI_MAX_INTEREST_AREA
+//       deg² (25, a regional view; Finland's extent is ~113) and
+//       for at most WALTTI_MAX_FEEDS_PER_QUERY feeds, largest
+//       overlap first. A country-sized view is still ANSWERED
+//       from the cache; it just cannot light feeds.
+//   (b) DUTY CYCLE — while interest persists, the broker
+//       connection samples WALTTI_SAMPLE_MS (15 s) out of every
+//       WALTTI_SAMPLE_MS + WALTTI_REST_MS (60 s): it connects,
+//       captures at least one update from nearly every active
+//       vehicle (they publish every few seconds), then
+//       disconnects and rests, serving the cache. Message
+//       volume — the quota term — divides by four. The honest
+//       price, stated plainly: a Waltti bus's shown position can
+//       be up to ~a minute older than under continuous
+//       reception (worst moment: just before the next sample),
+//       still inside the 120 s freshness limit, and updatedAt
+//       remains the feed's own timestamp — positions update in
+//       ~1-minute steps instead of continuously. New math: the
+//       worst single feed (Oulu, ~6 billed req/s) parked under
+//       a viewer for 12 h costs ~66k billed requests
+//       duty-cycled — under the quota on its own; today's mixed
+//       real use lands near ~15k/day.
+//
 // Honesty rules (same as every Migrabot source): positions are the
 // feed's real GPS (positionEstimated:false), a position older than
 // WALTTI_MAX_AGE_MS is dropped rather than shown stale, feeds with
@@ -147,6 +186,10 @@ export const WALTTI_MQTT_URL = 'wss://mqtt.digitransit.fi/';
 export const WALTTI_MAX_AGE_MS = 120_000; // drop positions older than ~2 min
 export const WALTTI_IDLE_MS = 180_000; // a feed's subscription lapses 3 min after the last query for its area
 export const WALTTI_TICK_MS = 60_000; // while any feed is wanted, the DO alarm wakes every minute (session upkeep + interest expiry); nothing wanted → no alarm at all
+export const WALTTI_SAMPLE_MS = 15_000; // duty cycle (2026-12-18): the broker connection samples this long, then rests — see the header's SECOND BURN note
+export const WALTTI_REST_MS = 45_000; // duty-cycle rest between samples; queries during the rest are served from the cache
+export const WALTTI_MAX_INTEREST_AREA = 25; // deg² — a /vehicles bbox larger than this registers NO interest (it is still answered from the cache)
+export const WALTTI_MAX_FEEDS_PER_QUERY = 6; // per-query interest cap; the largest bbox∩feed overlaps win
 const MQTT_KEEPALIVE_SEC = 30; // Digitransit docs: keepalive < 60 s, retry ~30 s
 const MQTT_RECONNECT_BACKOFF_MS = 30_000;
 
@@ -193,6 +236,31 @@ export function walttiFeedById(id) {
 export function walttiFeedsForBbox(bbox) {
   if (!Array.isArray(bbox) || bbox.length !== 4) return [];
   return WALTTI_FEEDS.filter(f => walttiBoxesTouch(bbox, f.bbox));
+}
+
+// The interest gate (2026-12-18, the second burn): which of the
+// feeds a bbox touches may a /vehicles call actually WAKE? A
+// country-sized bbox (the map's opening view, a crawler, the
+// backend's rectangle union of distant cities) touches every
+// feed — letting it register interest lights ~695 msg/s of
+// broker traffic (≈35 billed requests/s) and eats the free
+// tier's whole day in under an hour. So: no interest at all
+// from a bbox larger than WALTTI_MAX_INTEREST_AREA deg², and
+// never more than WALTTI_MAX_FEEDS_PER_QUERY feeds per call,
+// largest bbox∩feed overlap first (the areas the caller is
+// most actually looking at). The call is still answered from
+// the cache either way — the gate only governs waking.
+export function walttiInterestFeeds(bbox) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return [];
+  const area = Math.max(0, bbox[1] - bbox[0]) * Math.max(0, bbox[3] - bbox[2]);
+  if (!(area > 0) || area > WALTTI_MAX_INTEREST_AREA) return [];
+  const overlap = (f) => Math.max(0, Math.min(bbox[1], f.bbox[1]) - Math.max(bbox[0], f.bbox[0]))
+    * Math.max(0, Math.min(bbox[3], f.bbox[3]) - Math.max(bbox[2], f.bbox[2]));
+  return walttiFeedsForBbox(bbox)
+    .map(f => ({ f, a: overlap(f) }))
+    .sort((x, y) => y.a - x.a)
+    .slice(0, WALTTI_MAX_FEEDS_PER_QUERY)
+    .map(({ f }) => f);
 }
 
 // ---------- topic parsing ----------
@@ -287,6 +355,13 @@ export function parseWalttiVehicleMessage(topic, buf) {
     fromName: null,
     toName: t.headsign || (desc ? wStr(desc, 2) : null),
     tripId: t.tripId || (trip ? wStr(trip, 1) : null),
+    // The topic's own direction + start levels (v130): the
+    // journey join's fallback identity for feeds whose trip ids
+    // do not carry the parseable skeleton parseWalttiTripKey
+    // needs. Both are the feed's own published values.
+    directionId: t.directionId != null && t.directionId !== '' ? Number(t.directionId)
+      : (trip ? wVarint(trip, 6) : null),
+    startTime: t.startTime || (trip ? wStr(trip, 2) : null),
     nextStop: wStr(vp, 7) || t.nextStop,
     updatedAt: tsSec ? new Date(tsSec * 1000).toISOString() : null,
     positionEstimated: false,
@@ -441,12 +516,16 @@ export class MqttDecoder {
 // one; tests inject a fake):
 //   { send(Uint8Array), close(), setHandlers({ onOpen, onBytes, onClose }) }
 export class WalttiMqttSession {
-  constructor({ transportFactory, cache, clientId, url = WALTTI_MQTT_URL, keepaliveSec = MQTT_KEEPALIVE_SEC }) {
+  constructor({ transportFactory, cache, clientId, url = WALTTI_MQTT_URL, keepaliveSec = MQTT_KEEPALIVE_SEC, sampleMs = WALTTI_SAMPLE_MS, restMs = WALTTI_REST_MS }) {
     this.transportFactory = transportFactory;
     this.cache = cache;
     this.clientId = clientId || ('migrabot-' + Math.random().toString(36).slice(2, 10));
     this.url = url;
     this.keepaliveSec = keepaliveSec;
+    this.sampleMs = sampleMs; // duty cycle: how long one broker sample lasts
+    this.restMs = restMs; // duty cycle: how long the connection then rests (cache keeps serving)
+    this.sampleUntil = 0; // ms epoch the current sample ends (0 = not sampling)
+    this.restUntil = 0; // ms epoch the current rest ends (0 = not resting)
     this.state = 'idle'; // idle | connecting | connected
     this.transport = null;
     this.decoder = null;
@@ -471,6 +550,7 @@ export class WalttiMqttSession {
   ensureConnected(nowMs = Date.now()) {
     if (this.state !== 'idle') return;
     if (nowMs < this.nextConnectAt) return; // backoff — docs: retry ~30 s, never hammer
+    if (nowMs < this.restUntil) return; // duty-cycle rest — the cache is serving; do not reopen the broker yet
     if (!this.interest.size) return; // nobody is watching — stay off
     let transport;
     try {
@@ -490,11 +570,20 @@ export class WalttiMqttSession {
         catch (e) { this.handleDrop(Date.now()); }
       },
       onBytes: (bytes) => this.handleBytes(bytes),
-      onClose: () => this.handleDrop(Date.now()),
+      // Only THIS transport's close is a drop. A deliberate
+      // close (duty-cycle endSample, interest-empty disconnect)
+      // nulls this.transport BEFORE closing, so its close event
+      // arrives stale and must not be mourned as a failure —
+      // otherwise every deliberate stop would echo back as a
+      // 30 s reconnect backoff (a wart the duty cycle exposed:
+      // with a rest shorter than the backoff, the next sample
+      // could never start on time), and a stale close could
+      // even kill a freshly opened replacement connection.
+      onClose: () => { if (this.transport === transport) this.handleDrop(Date.now()); },
     });
   }
-  handleBytes(bytes) {
-    const now = Date.now();
+  handleBytes(bytes, nowMs = Date.now()) {
+    const now = nowMs;
     this.lastReceivedAt = now;
     let packets;
     try { packets = this.decoder.push(bytes); } catch (e) { this.handleDrop(now); return; }
@@ -506,6 +595,10 @@ export class WalttiMqttSession {
           return;
         }
         this.state = 'connected';
+        // A fresh connection opens a duty-cycle sample window
+        // (a reconnect after a drop inside the same window keeps
+        // the original deadline — the drop already cost silence).
+        if (!this.sampleUntil || now > this.sampleUntil) this.sampleUntil = now + this.sampleMs;
         this.syncSubscriptions(now);
       } else if (p.type === 'publish') {
         this.messagesReceived++;
@@ -521,6 +614,31 @@ export class WalttiMqttSession {
     if (this.state === 'connected' && now - this.lastSentAt >= (this.keepaliveSec - 5) * 1000) {
       try { this.send(mqttEncodePingreq(), now); } catch (e) { this.handleDrop(now); }
     }
+    // Duty cycle: the sample window has closed — disconnect and
+    // rest. While connected the broker delivers constantly, so
+    // this check rides on message traffic; the alarm's tick()
+    // covers near-silent feeds. Positions keep serving from the
+    // cache throughout the rest.
+    if (this.state === 'connected' && this.sampleUntil && now > this.sampleUntil) {
+      this.endSample(now);
+    }
+  }
+  // End the current duty-cycle sample deliberately (NOT a
+  // failure — no reconnect backoff): close the broker connection
+  // and rest until restUntil. Interest is untouched; the next
+  // tick or query after the rest opens the next sample.
+  endSample(nowMs) {
+    if (this.transport && this.state === 'connected') {
+      try { this.send(mqttEncodeDisconnect(), nowMs); } catch (e) { /* closing anyway */ }
+    }
+    const t = this.transport;
+    this.transport = null;
+    this.decoder = null;
+    this.state = 'idle';
+    this.subscribed.clear();
+    this.sampleUntil = 0;
+    this.restUntil = nowMs + this.restMs;
+    if (t) { try { t.close(); } catch (e) { /* already gone */ } }
   }
   syncSubscriptions(nowMs = Date.now()) {
     if (this.state !== 'connected') return;
@@ -546,6 +664,10 @@ export class WalttiMqttSession {
   // detection, and reconnect after backoff.
   tick(nowMs = Date.now()) {
     if (this.state === 'connected') {
+      if (this.sampleUntil && nowMs > this.sampleUntil) {
+        this.endSample(nowMs); // duty-cycle sample over (a near-silent feed may not trip the handleBytes check)
+        return;
+      }
       if (nowMs - this.lastReceivedAt > this.keepaliveSec * 1500) {
         this.handleDrop(nowMs); // broker went silent past 1.5× keepalive — treat as dead
         return;
@@ -577,6 +699,8 @@ export class WalttiMqttSession {
     this.decoder = null;
     this.state = 'idle';
     this.subscribed.clear();
+    this.sampleUntil = 0; // a deliberate stop clears the duty cycle — the next wake samples at once
+    this.restUntil = 0;
     this.nextConnectAt = 0; // a deliberate idle stop is not a failure — reconnect at once when interest returns
     if (t) { try { t.close(); } catch (e) { /* already gone */ } }
   }
@@ -587,6 +711,8 @@ export class WalttiMqttSession {
       subscribed: [...this.subscribed],
       messagesReceived: this.messagesReceived,
       lastError: this.lastError,
+      sampleUntilMs: this.sampleUntil || null, // duty cycle: when the current sample ends
+      restUntilMs: this.restUntil || null, // duty cycle: when the current rest ends
     };
   }
 }
@@ -626,7 +752,12 @@ function walttiWebSocketTransport(url) {
 // the client's fast-start polls pick the buses up within
 // seconds once the feed lands). If the DO is evicted, in-memory
 // interest is lost with it; the next query re-registers and
-// reconnects — the same cold start by another name.
+// reconnects — the same cold start by another name. Two caps
+// bound the quota regardless of caller behaviour (2026-12-18,
+// see the header's SECOND BURN note): the interest gate refuses
+// to wake feeds for oversized bboxes, and the session's duty
+// cycle samples the broker 15 s per minute instead of holding
+// the connection open.
 export class WalttiVehiclesDO {
   constructor(state, env) {
     this.state = state;
@@ -639,7 +770,7 @@ export class WalttiVehiclesDO {
     });
     this.interest = new Map(); // feedId -> ms of the last query that asked for its area
     this.nextAlarmAt = 0; // ms the armed alarm is due (in-memory mirror; avoids a storage write per query)
-    this.stats = { startedAt: Date.now(), fetches: 0, alarms: 0 };
+    this.stats = { startedAt: Date.now(), fetches: 0, alarms: 0, interestRefusals: 0 };
   }
   // Feeds still inside their idle window; expired entries are
   // dropped as a side effect.
@@ -703,8 +834,14 @@ export class WalttiVehiclesDO {
       // The bbox is the wake hint: register interest in the feeds
       // it touches BEFORE answering, so this answer's `feeds`
       // names what is being warmed even when the cache is still
-      // cold for them.
-      const feeds = bbox ? walttiFeedsForBbox(bbox).map(f => f.id) : [];
+      // cold for them. The interest GATE (walttiInterestFeeds)
+      // decides what may actually wake: an oversized bbox is
+      // answered from the cache but registers nothing — the
+      // 2026-12-18 burn was country-sized bboxes lighting every
+      // feed at once. Refusals are counted for /status.
+      const touched = bbox ? walttiFeedsForBbox(bbox) : [];
+      const feeds = bbox ? walttiInterestFeeds(bbox).map(f => f.id) : [];
+      if (touched.length > feeds.length) this.stats.interestRefusals++;
       await this.noteInterest(feeds, now);
       const st = this.session.status();
       return new Response(JSON.stringify({
@@ -719,6 +856,7 @@ export class WalttiVehiclesDO {
       return new Response(JSON.stringify({
         session: this.session.status(),
         cached: this.cache.size(),
+        interestRefusals: this.stats.interestRefusals,
         interest: [...this.interest.entries()].map(([feed, seen]) => ({
           feed, lastQuerySecAgo: Math.max(0, Math.round((now - seen) / 1000)),
         })),
