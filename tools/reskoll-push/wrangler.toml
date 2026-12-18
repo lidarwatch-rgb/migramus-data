@@ -1,0 +1,18 @@
+name = "reskoll-push"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# Server-side watch alarms: re-check due watches every 5 minutes.
+# 288 runs/day; each run is capped (see worker.js) so the free tier
+# is never at risk. Watches check every 30 min while their departure
+# is >3 h out, every 5 min inside 3 h.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "PUSH_STORE"
+class_name = "PushStoreDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushStoreDO"]
