@@ -75,3 +75,7 @@ worst case (cron) + cache-served reads.
   `node generate.mjs`
 - `publish.py` — pushes this directory to
   `tools/entur-worker/` in migramus-data via the GitHub API.
+- `smoke.mjs` — node smoke test: the generated Worker's wire
+  scanner vs the app's own parser on a real captured feed sample
+  (`fixtures/entur-vp-sample.pb`), occupancy included.
+  Run: `node smoke.mjs`.

@@ -23,7 +23,8 @@ OWNER = "lidarwatch-rgb"
 REPO = "migramus-data"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = ["worker.js", "wrangler.toml", "README.md", "generate.mjs", "src-head.js", "publish.py"]
+FILES = ["worker.js", "wrangler.toml", "README.md", "generate.mjs", "src-head.js", "publish.py",
+         "smoke.mjs", "fixtures/entur-vp-sample.pb"]
 PREFIX = "tools/entur-worker"
 
 
@@ -85,8 +86,10 @@ def main():
                              'type': 'blob', 'sha': blob['sha']})
     status, tree = api('POST', f'/repos/{OWNER}/{REPO}/git/trees',
                        {'base_tree': base_tree, 'tree': tree_entries})
+    message = next((a for a in sys.argv[1:] if not a.startswith('--')),
+                   'Update entur-reduce Worker')
     status, commit = api('POST', f'/repos/{OWNER}/{REPO}/git/commits',
-                         {'message': 'Add entur-reduce Worker (Norwegian vehicle join off the Pages request path, v127)',
+                         {'message': message,
                           'tree': tree['sha'], 'parents': [head_sha]})
     status, updated = api('PATCH', f'/repos/{OWNER}/{REPO}/git/refs/heads/main',
                           {'sha': commit['sha']})

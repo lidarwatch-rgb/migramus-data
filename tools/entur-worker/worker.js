@@ -70,6 +70,7 @@ const JOURNEY_DEFAULTS = {
   originName: null, originDeparture: null, originTimeIsEstimate: false,
   destinationName: null, destArrivalScheduled: null, destEta: null, destEtaIsEstimate: false,
   modeResolved: false,
+  occupancy: null, occupancyPct: null,
 };
 
 let vehicleIndexCache = null; // { at, doc } — the compact join index
@@ -223,12 +224,15 @@ function int32FromLow(low) {
 
 // VehiclePositions, scanned. Output shape matches the app's
 // parseVehiclePositionsFeed exactly (id/mode/lat/lon/bearing/
-// speed in km/h/route/trip/start fields/label/updatedAt) so the
-// join below — and the Pages adapter consuming the payload — see
-// no difference. Field numbers (transit_realtime.proto):
+// speed in km/h/route/trip/start fields/label/updatedAt plus
+// occupancy/occupancyPct via the app's occupancyFromStatus,
+// copied in below by generate.mjs) so the join below — and the
+// Pages adapter consuming the payload — see no difference.
+// Field numbers (transit_realtime.proto):
 //   FeedMessage:    header = 1, entity = 2
 //   FeedEntity:     id = 1, vehicle = 4
-//   VehiclePosition: trip = 1, position = 2, timestamp = 6, vehicle = 8
+//   VehiclePosition: trip = 1, position = 2, timestamp = 6, vehicle = 8,
+//                   occupancy_status = 9, occupancy_percentage = 10
 //   TripDescriptor: trip_id = 1, start_time = 2, start_date = 3,
 //                   route_id = 5, direction_id = 6
 //   Position:       latitude = 1, longitude = 2, bearing = 3, speed = 5
@@ -257,6 +261,8 @@ function scanVehiclePositionsFeed(buf) {
     let vehS = -1;
     let vehE = -1;
     let ts = 0;
+    let occStatus = null;
+    let occPct = null;
     scanFields(buf, vpS, vpE, (f, w, s, e, val) => {
       if (w === 2) {
         if (f === 1) { tripS = s; tripE = e; }
@@ -264,6 +270,10 @@ function scanVehiclePositionsFeed(buf) {
         else if (f === 8) { vehS = s; vehE = e; }
       } else if (f === 6 && w === 0) {
         ts = val;
+      } else if (f === 9 && w === 0) {
+        occStatus = val;
+      } else if (f === 10 && w === 0) {
+        occPct = val;
       }
     });
     if (posS < 0) return;
@@ -307,6 +317,7 @@ function scanVehiclePositionsFeed(buf) {
     }
     const updatedAt = ts ? new Date(ts * 1000).toISOString() : null;
     const vehicleLabel = label || vehicleId || entityId;
+    const occ = occupancyFromStatus(occStatus, occPct);
     vehicles.push({
       id: vehicleId || entityId,
       mode: 'bus',
@@ -325,6 +336,8 @@ function scanVehiclePositionsFeed(buf) {
       vehicleLabel,
       updatedAt,
       timestamp: updatedAt,
+      occupancy: occ.occupancy,
+      occupancyPct: occ.occupancyPct,
     });
   });
   return vehicles;
@@ -500,6 +513,7 @@ async function buildAll() {
       vehicles: slim.length,
       resolved: slim.filter(v => v.routeName).length,
       withDelay: slim.filter(v => v.delayMin != null).length,
+      withOccupancy: slim.filter(v => v.occupancy).length,
       tripUpdates: tu.tripUpdates,
       delays: Object.keys(tu.delays).length,
       vehicleIndexLoaded: !!vIdx,
@@ -664,11 +678,31 @@ function timeField(fields, n) {
 // GTFS-Realtime (transit_realtime.proto) field numbers used here:
 //   FeedMessage:    header = 1, entity = 2
 //   FeedEntity:     id = 1, trip_update = 3, vehicle = 4
-//   VehiclePosition: trip = 1, position = 2, timestamp = 6, vehicle = 8
+//   VehiclePosition: trip = 1, position = 2, timestamp = 6, vehicle = 8,
+//                    occupancy_status = 9, occupancy_percentage = 10
 //   TripDescriptor: trip_id = 1, route_id = 5
 //   Position:       latitude = 1, longitude = 2, bearing = 3, speed = 5
 //                   (speed is m/s in GTFS-RT; normalised to km/h below)
 //   VehicleDescriptor: id = 1, label = 2
+
+// GTFS-RT OccupancyStatus, normalised to the app's short tokens:
+//   0 EMPTY → 'empty', 1 MANY_SEATS_AVAILABLE → 'many_seats',
+//   2 FEW_SEATS_AVAILABLE → 'few_seats', 3 STANDING_ROOM_ONLY and
+//   4 CRUSHED_STANDING_ROOM_ONLY → 'standing', 5 FULL → 'full',
+//   6 NOT_ACCEPTING_PASSENGERS and 8 NOT_BOARDABLE →
+//   'not_accepting', 7 NO_DATA_AVAILABLE → null. NO_DATA is the
+//   feed itself saying "no data", so it maps to null exactly like
+//   an absent field: occupancy is surfaced only when a feed
+//   actually reports it, and a percentage only when the feed
+//   sends one (occupancy_percentage, field 10).
+const OCCUPANCY_TOKENS = ['empty', 'many_seats', 'few_seats', 'standing', 'standing', 'full', 'not_accepting', null, 'not_accepting'];
+function occupancyFromStatus(status, pct) {
+  const token = status == null ? null : (OCCUPANCY_TOKENS[status] || null);
+  return {
+    occupancy: token,
+    occupancyPct: token && pct != null && Number.isFinite(pct) ? pct : null,
+  };
+}
 function parseVehiclePositionsFeed(buf) {
   const feed = decodeProtobufFields(buf);
   const vehicles = [];
@@ -709,6 +743,7 @@ function parseVehiclePositionsFeed(buf) {
     const speedMs = floatField(pos, 5);
     const updatedAt = ts ? new Date(ts * 1000).toISOString() : null;
     const vehicleLabel = label || vehicleId || entityId;
+    const occ = occupancyFromStatus(varintField(vp, 9), varintField(vp, 10));
     vehicles.push({
       id: vehicleId || entityId,
       mode: 'bus',
@@ -727,6 +762,8 @@ function parseVehiclePositionsFeed(buf) {
       vehicleLabel,
       updatedAt,
       timestamp: updatedAt,
+      occupancy: occ.occupancy,
+      occupancyPct: occ.occupancyPct,
     });
   }
   return vehicles;
