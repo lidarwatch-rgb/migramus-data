@@ -11,8 +11,9 @@ import { readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import {
   b64urlEncode, b64urlDecode, getOrCreateVapid, createVapidJwt,
-  encryptPushPayload, parseRegisterEvent, eventMatchesSub,
+  encryptPushPayload, parseRegisterEvent, parsePublishedMs, eventMatchesSub,
   buildEventPayload, runCheckCycle, validatePushSubscription, validateFollows,
+  runDigestCycle, digestWindow, buildDigestPayload,
 } from '../worker.js';
 
 const subtle = crypto.subtle;
@@ -27,9 +28,10 @@ class MemDb {
   async setMeta(k, v) { this.meta.set(k, String(v)); }
   async addToCounter(n, x) { this.counters.set(n, (this.counters.get(n) || 0) + x); }
   async getCounter(n) { return this.counters.get(n) || 0; }
-  addSub(rec) { this.subs.set(rec.token, { failCount: 0, types: [], ...rec }); }
+  addSub(rec) { this.subs.set(rec.token, { failCount: 0, types: [], lastDigestDate: null, ...rec }); }
   async listSubscriptions(limit) { return [...this.subs.values()].slice(0, limit); }
   async setWatermark(token, wm) { const s = this.subs.get(token); if (s) s.watermark = wm; }
+  async setLastDigestDate(token, d) { const s = this.subs.get(token); if (s) s.lastDigestDate = d; }
   async deleteSubscription(token) { this.subs.delete(token); }
 }
 
@@ -254,4 +256,169 @@ test('validation rejects bad subscriptions and bad follow lists', async () => {
   assert.ok(validateFollows({ cities: [{ name: '' }] }));
   assert.ok(validateFollows({ cities: Array.from({ length: 21 }, (_, i) => ({ name: 'Stad' + i })) }));
   assert.equal(validateFollows({ cities: [{ name: 'Skellefteå', county: 'Västerbottens län' }], types: ['Brand'] }), null);
+  assert.equal(validateFollows({ cities: [{ name: 'Skellefteå', digest: true }] }), null, 'a boolean digest flag is a valid follow entry');
+  assert.ok(validateFollows({ cities: [{ name: 'Skellefteå', digest: 'yes' }] }), 'a non-boolean digest flag is rejected');
+});
+
+// ---------- the morning digest ----------
+
+// December in Sweden is CET (UTC+1): the 07:00 digest moment is
+// 06:00Z, and the night window 22:00–07:00 local is 21:00Z–06:00Z.
+const DIGEST_NOW = Date.parse('2026-12-18T06:05:00Z');   // 07:05 Stockholm
+const DIGEST_EARLY = Date.parse('2026-12-18T05:55:00Z'); // 06:55 Stockholm
+
+function nightEvent(id, date, time, type, city) {
+  const day = date.slice(8, 10).replace(/^0/, '');
+  return {
+    id, datetime: `${date} ${time} +01:00`,
+    name: `${day} december ${time.slice(0, 5).replace(':', '.')}, ${type}, ${city}`,
+    summary: 'Sammanfattning från Polisen.',
+    url: '/aktuellt/handelser/x/', type,
+    location: { name: 'Västerbottens län', gps: '64.0,20.0' },
+  };
+}
+
+// The night of 17→18 Dec for Skellefteå, plus the boundary cases.
+const NIGHT_FEED = [
+  nightEvent(9001, '2026-12-17', '22:30:00', 'Trafikolycka', 'Skellefteå'), // in
+  nightEvent(9002, '2026-12-18', '02:15:00', 'Brand', 'Skellefteå'),        // in
+  nightEvent(9003, '2026-12-18', '06:59:00', 'Trafikolycka', 'Skellefteå'), // in
+  nightEvent(9004, '2026-12-18', '07:00:00', 'Brand', 'Skellefteå'),        // out: published AT 07:00
+  nightEvent(9005, '2026-12-17', '21:59:00', 'Brand', 'Skellefteå'),        // out: before 22:00
+  nightEvent(9006, '2026-12-18', '03:00:00', 'Brand', 'Umeå'),              // other city
+];
+
+test('parsePublishedMs handles the register\'s non-padded hour', () => {
+  assert.equal(parsePublishedMs('2026-12-18 8:36:12 +01:00'), Date.parse('2026-12-18T07:36:12Z'));
+  assert.equal(parsePublishedMs('2026-12-18 17:46:03 +01:00'), Date.parse('2026-12-18T16:46:03Z'));
+  assert.equal(parsePublishedMs('inte ett datum'), null);
+  assert.equal(parsePublishedMs(null), null);
+});
+
+test('digestWindow: Stockholm 07:00 gate and the 22:00–07:00 night, DST included', () => {
+  const w = digestWindow(DIGEST_NOW);
+  assert.equal(w.digestDate, '2026-12-18');
+  assert.equal(w.due, true);
+  assert.equal(w.startMs, Date.parse('2026-12-17T21:00:00Z'));
+  assert.equal(w.endMs, Date.parse('2026-12-18T06:00:00Z'));
+  assert.equal(digestWindow(DIGEST_EARLY).due, false);
+  const summer = digestWindow(Date.parse('2026-07-15T05:05:00Z')); // 07:05 CEST
+  assert.equal(summer.digestDate, '2026-07-15');
+  assert.equal(summer.due, true);
+  assert.equal(summer.startMs, Date.parse('2026-07-14T20:00:00Z'), '22:00 CEST = 20:00Z');
+  assert.equal(summer.endMs, Date.parse('2026-07-15T05:00:00Z'), '07:00 CEST = 05:00Z');
+});
+
+test('buildDigestPayload: count, singular form, top-3 type examples', () => {
+  const one = buildDigestPayload('Umeå', [{ type: 'Brand' }], '2026-12-18');
+  assert.equal(one.title, 'I natt i Umeå: 1 händelse');
+  assert.equal(one.body, 'Brand');
+  assert.equal(one.url, '/?city=Ume%C3%A5');
+  const many = buildDigestPayload('Umeå', [
+    { type: 'A' }, { type: 'B' }, { type: 'B' }, { type: 'B' },
+    { type: 'C' }, { type: 'C' }, { type: 'D' },
+  ], '2026-12-18');
+  assert.equal(many.title, 'I natt i Umeå: 7 händelser');
+  assert.equal(many.body, '3× B · 2× C · A');
+});
+
+async function digestSetup(cities, extra = {}) {
+  const db = new MemDb();
+  const keys = await makeSubscriptionKeys();
+  db.addSub({
+    token: 'd1', endpoint: 'https://push.example/d1', p256dh: keys.p256dh, auth: keys.auth,
+    cities, watermark: 999999, ...extra,
+  });
+  const vapid = await getOrCreateVapid(db);
+  return { db, keys, vapid };
+}
+
+test('digest: one summary push for the night, exactly once per day', async () => {
+  const { db, keys, vapid } = await digestSetup([{ name: 'Skellefteå', digest: true }]);
+  const feedRef = { feed: NIGHT_FEED };
+  const pushes = [];
+  const fetchImpl = makeFetch(feedRef, pushes);
+
+  const s1 = await runDigestCycle(db, fetchImpl, DIGEST_NOW, vapid);
+  assert.equal(s1.due, true);
+  assert.equal(s1.pushes, 1);
+  assert.equal(pushes.length, 1);
+  const plain = await decryptPush(keys.privateKey, keys.publicBytes, keys.authBytes, pushes[0].opts.body);
+  const payload = JSON.parse(new TextDecoder().decode(plain));
+  assert.equal(payload.type, 'morning_digest');
+  assert.equal(payload.title, 'I natt i Skellefteå: 3 händelser');
+  assert.equal(payload.body, '2× Trafikolycka · Brand');
+  assert.equal(payload.url, '/?city=Skellefte%C3%A5');
+  assert.equal(db.subs.get('d1').lastDigestDate, '2026-12-18');
+  assert.equal(await db.getCounter('digestsSent'), 1);
+
+  // A minute later, and an hour later: the guard holds — no repeat.
+  const s2 = await runDigestCycle(db, fetchImpl, DIGEST_NOW + 60000, vapid);
+  assert.equal(s2.pushes, 0);
+  const s3 = await runDigestCycle(db, fetchImpl, DIGEST_NOW + 3600000, vapid);
+  assert.equal(s3.pushes, 0);
+  assert.equal(pushes.length, 1);
+});
+
+test('digest: before 07:00 Stockholm nothing is due', async () => {
+  const { db, vapid } = await digestSetup([{ name: 'Skellefteå', digest: true }]);
+  const pushes = [];
+  const s = await runDigestCycle(db, makeFetch({ feed: NIGHT_FEED }, pushes), DIGEST_EARLY, vapid);
+  assert.equal(s.due, false);
+  assert.equal(s.pushes, 0);
+  assert.equal(pushes.length, 0);
+  assert.equal(db.subs.get('d1').lastDigestDate, null);
+});
+
+test('digest: a quiet night sends nothing but still counts as done', async () => {
+  const { db, vapid } = await digestSetup([{ name: 'Kiruna', digest: true }]);
+  const pushes = [];
+  const s = await runDigestCycle(db, makeFetch({ feed: NIGHT_FEED }, pushes), DIGEST_NOW, vapid);
+  assert.equal(s.pushes, 0);
+  assert.equal(s.quiet, 1);
+  assert.equal(pushes.length, 0, 'no spam on a quiet night');
+  assert.equal(db.subs.get('d1').lastDigestDate, '2026-12-18');
+});
+
+test('digest: a city followed without the digest flag is left alone', async () => {
+  const { db, vapid } = await digestSetup([{ name: 'Skellefteå' }]);
+  const pushes = [];
+  const s = await runDigestCycle(db, makeFetch({ feed: NIGHT_FEED }, pushes), DIGEST_NOW, vapid);
+  assert.equal(s.pushes, 0);
+  assert.equal(s.subs, 0);
+  assert.equal(pushes.length, 0);
+  assert.equal(db.subs.get('d1').lastDigestDate, null);
+});
+
+test('digest: the subscription type filter applies to the night summary too', async () => {
+  const { db, keys, vapid } = await digestSetup([{ name: 'Skellefteå', digest: true }], { types: ['Brand'] });
+  const pushes = [];
+  const s = await runDigestCycle(db, makeFetch({ feed: NIGHT_FEED }, pushes), DIGEST_NOW, vapid);
+  assert.equal(s.pushes, 1);
+  const plain = await decryptPush(keys.privateKey, keys.publicBytes, keys.authBytes, pushes[0].opts.body);
+  const payload = JSON.parse(new TextDecoder().decode(plain));
+  assert.equal(payload.title, 'I natt i Skellefteå: 1 händelse');
+  assert.equal(payload.body, 'Brand');
+});
+
+test('digest: a gone subscription (410) is deleted, as with alarms', async () => {
+  const { db, vapid } = await digestSetup([{ name: 'Skellefteå', digest: true }]);
+  const pushes = [];
+  const s = await runDigestCycle(db, makeFetch({ feed: NIGHT_FEED }, pushes, () => 410), DIGEST_NOW, vapid);
+  assert.equal(s.deadSubs, 1);
+  assert.equal(db.subs.has('d1'), false);
+});
+
+test('digest: register failure leaves the day unmarked so the next minute retries', async () => {
+  const { db, vapid } = await digestSetup([{ name: 'Skellefteå', digest: true }]);
+  const pushes = [];
+  const failing = async (url, opts = {}) => {
+    if (String(url).startsWith('https://polisen.se/api/events')) throw new Error('down');
+    pushes.push({ url: String(url), opts });
+    return new Response('', { status: 201 });
+  };
+  const s = await runDigestCycle(db, failing, DIGEST_NOW, vapid);
+  assert.equal(s.pushes, 0);
+  assert.equal(s.errors, 1);
+  assert.equal(db.subs.get('d1').lastDigestDate, null, 'not marked: the digest is deferred, not dropped');
 });

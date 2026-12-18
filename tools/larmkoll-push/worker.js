@@ -33,6 +33,11 @@
 // - Subscriptions that answer 404/410 at the push service are
 //   deleted. Facts in pushes are Polisen's own (type, city, summary
 //   snippet) — the worker adds no claims of its own.
+// - Morning digest: a follow entry may carry digest:true. Once a
+//   day after 07:00 Europe/Stockholm the same cron also runs
+//   runDigestCycle, which sends one summary push per digest city
+//   about the night (22:00–07:00 publications) — or nothing at all
+//   on a quiet night. Exactly-once per day via last_digest_date.
 // - VAPID keys are generated INSIDE the Durable Object on first use;
 //   the private key never leaves it. No dashboard secrets.
 // - No accounts, no email addresses: an anonymous push endpoint plus
@@ -230,6 +235,20 @@ export function foldName(s) {
 
 const NAME_RE = /^(\d{1,2})\s+([a-zåäö]+)\s+(\d{1,2})\.(\d{2}),\s+(.+),\s*([^,]+)$/i;
 
+// "2026-12-18 8:36:12 +01:00" -> epoch ms. The register does NOT
+// zero-pad the hour, so the fields accept 1–2 digits and are padded
+// before Date.parse (same handling as the canonical parser).
+const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[ ](\d{1,2}):(\d{1,2}):(\d{1,2})\s*([+-]\d{2}:\d{2})?$/;
+
+export function parsePublishedMs(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = DATETIME_RE.exec(raw.trim());
+  if (!m) return null;
+  const p2 = (x) => String(parseInt(x, 10)).padStart(2, '0');
+  const t = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${p2(m[4])}:${p2(m[5])}:${p2(m[6])}${m[7] || '+01:00'}`);
+  return isFinite(t) ? t : null;
+}
+
 export function parseRegisterEvent(raw) {
   if (!raw || !Number.isFinite(raw.id) || typeof raw.name !== 'string') return null;
   const m = NAME_RE.exec(raw.name.trim());
@@ -241,6 +260,7 @@ export function parseRegisterEvent(raw) {
     city,
     type,
     summary: typeof raw.summary === 'string' ? raw.summary : '',
+    publishedMs: parsePublishedMs(raw.datetime),
   };
 }
 
@@ -358,6 +378,168 @@ export async function runCheckCycle(db, fetchImpl, nowMs, vapid) {
 }
 
 // ----------------------------------------------------------------
+// The morning digest ("Morgonsammanfattning 07:00"). A follow entry
+// may carry digest:true for a city; once a day, when Europe/Stockholm
+// passes 07:00, each such subscription gets ONE push per digest city
+// summarising the night — events Polisen published 22:00–07:00 local:
+// "I natt i {stad}: N händelser" + the up-to-3 most frequent types.
+// A quiet night sends NOTHING (no spam) but still counts as done.
+// Exactly-once per subscription per day is guarded by the
+// last_digest_date column: it is written only after every digest
+// city of the subscription was processed without failure, so a
+// transient error defers the digest to the next minute instead of
+// dropping or duplicating it. The per-city register query
+// (?locationName=) is used rather than the national feed because the
+// national 500 may not reach back over a whole busy night; results
+// are still fold-matched locally on the parsed city, so county
+// summaries never leak into a city digest. The subscription's type
+// filter applies to digests exactly as it does to alarms.
+
+const MAX_DIGEST_PUSHES_PER_RUN = 40;
+const MAX_DIGEST_FETCHES_PER_RUN = 60;
+const DIGEST_HOUR = 7;       // 07:00 Europe/Stockholm
+const NIGHT_START_HOUR = 22; // night window opens 22:00 the day before
+
+export function stockholmParts(nowMs) {
+  const dtf = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const out = {};
+  for (const p of dtf.formatToParts(new Date(nowMs))) out[p.type] = p.value;
+  return {
+    year: parseInt(out.year, 10), month: parseInt(out.month, 10), day: parseInt(out.day, 10),
+    hour: parseInt(out.hour, 10), minute: parseInt(out.minute, 10),
+  };
+}
+
+function stockholmOffsetMs(atMs) {
+  const d = new Date(atMs);
+  const asLocal = new Date(d.toLocaleString('en-US', { timeZone: 'Europe/Stockholm' }));
+  const asUtc = new Date(d.toLocaleString('en-US', { timeZone: 'UTC' }));
+  return asLocal.getTime() - asUtc.getTime();
+}
+
+// Epoch ms for a Stockholm wall-clock time (the offset iteration
+// keeps it right across DST changes).
+export function stockholmWallToUtcMs(year, month, day, hour, minute) {
+  let guess = Date.UTC(year, month - 1, day, hour, minute || 0);
+  for (let i = 0; i < 2; i++) {
+    guess = Date.UTC(year, month - 1, day, hour, minute || 0) - stockholmOffsetMs(guess);
+  }
+  return guess;
+}
+
+function dateStrOf(year, month, day) {
+  return year + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
+}
+
+// The digest for Stockholm-date (year, month, day): its night window
+// and whether `nowMs` is at/after the 07:00 send time.
+export function digestWindow(nowMs) {
+  const p = stockholmParts(nowMs);
+  const digestDate = dateStrOf(p.year, p.month, p.day);
+  const prev = new Date(Date.UTC(p.year, p.month - 1, p.day) - 86400000);
+  const startMs = stockholmWallToUtcMs(prev.getUTCFullYear(), prev.getUTCMonth() + 1, prev.getUTCDate(), NIGHT_START_HOUR, 0);
+  const endMs = stockholmWallToUtcMs(p.year, p.month, p.day, DIGEST_HOUR, 0);
+  return { digestDate, startMs, endMs, due: nowMs >= endMs };
+}
+
+export function buildDigestPayload(cityName, nightEvents, digestDate) {
+  const counts = new Map();
+  for (const ev of nightEvents) counts.set(ev.type, (counts.get(ev.type) || 0) + 1);
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
+  const examples = top.map(([type, n]) => (n > 1 ? n + '× ' + type : type)).join(' · ');
+  const n = nightEvents.length;
+  return {
+    type: 'morning_digest',
+    v: 1,
+    city: cityName,
+    title: `I natt i ${cityName}: ${n} händelse${n === 1 ? '' : 'r'}`,
+    body: examples,
+    url: '/?city=' + encodeURIComponent(cityName),
+    digestDate,
+  };
+}
+
+export async function runDigestCycle(db, fetchImpl, nowMs, vapid) {
+  const summary = { due: false, subs: 0, cities: 0, pushes: 0, quiet: 0, deadSubs: 0, deferred: 0, errors: 0 };
+  const win = digestWindow(nowMs);
+  summary.due = win.due;
+  if (!win.due) return summary;
+
+  const subs = await db.listSubscriptions(MAX_SUBS_PER_RUN);
+  let pushesSent = 0;
+  let fetchesUsed = 0;
+
+  for (const sub of subs) {
+    const digestCities = (sub.cities || []).filter((c) => c && c.digest === true && typeof c.name === 'string');
+    if (!digestCities.length) continue;
+    if (sub.lastDigestDate === win.digestDate) continue; // exactly-once guard
+    summary.subs++;
+    if (pushesSent >= MAX_DIGEST_PUSHES_PER_RUN || fetchesUsed >= MAX_DIGEST_FETCHES_PER_RUN) {
+      summary.deferred++; // unmarked: a later minute picks it up
+      continue;
+    }
+    const types = sub.types || [];
+    let subFailed = false;
+    let subGone = false;
+
+    for (const city of digestCities) {
+      if (fetchesUsed >= MAX_DIGEST_FETCHES_PER_RUN) { subFailed = true; break; }
+      fetchesUsed++;
+      summary.cities++;
+      let nightEvents = null;
+      try {
+        const resp = await fetchImpl(POLICE_API_URL + '?locationName=' + encodeURIComponent(city.name), {
+          headers: { 'User-Agent': CHECKER_UA, 'Accept': 'application/json' },
+        });
+        if (resp && resp.status === 200) {
+          const data = await resp.json();
+          if (Array.isArray(data)) {
+            const folded = foldName(city.name);
+            nightEvents = [];
+            for (const raw of data) {
+              const ev = parseRegisterEvent(raw);
+              if (!ev || !ev.city || foldName(ev.city) !== folded) continue;
+              if (ev.publishedMs === null || ev.publishedMs < win.startMs || ev.publishedMs >= win.endMs) continue;
+              if (types.length && !types.includes(ev.type)) continue;
+              nightEvents.push(ev);
+            }
+          }
+        }
+      } catch (e) { /* register unreachable for this city */ }
+      if (!nightEvents) { summary.errors++; subFailed = true; break; }
+      if (!nightEvents.length) { summary.quiet++; continue; } // quiet night: no spam
+      if (pushesSent >= MAX_DIGEST_PUSHES_PER_RUN) { subFailed = true; break; }
+      const payload = buildDigestPayload(city.name, nightEvents, win.digestDate);
+      const status = await sendPush(fetchImpl, sub, payload, vapid,
+        'digest-' + win.digestDate + '-' + foldName(city.name), nowMs);
+      pushesSent++;
+      if (status === 404 || status === 410) {
+        await db.deleteSubscription(sub.token);
+        summary.deadSubs++;
+        subGone = true;
+        break;
+      }
+      if (status >= 200 && status < 300) {
+        summary.pushes++;
+      } else {
+        summary.errors++;
+        subFailed = true; // transient: keep the date unmarked, retry next minute
+        break;
+      }
+    }
+    if (!subGone && !subFailed) {
+      await db.setLastDigestDate(sub.token, win.digestDate);
+    }
+  }
+
+  if (summary.pushes) await db.addToCounter('digestsSent', summary.pushes);
+  return summary;
+}
+
+// ----------------------------------------------------------------
 // Storage: one SQLite-backed Durable Object ("global" instance) —
 // the reskoll-push design. SQLite over KV: the free tier's KV write
 // budget cannot carry watermark updates; SQLite DO storage can.
@@ -372,6 +554,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   cities TEXT NOT NULL DEFAULT '[]',
   types TEXT NOT NULL DEFAULT '[]',
   watermark INTEGER NOT NULL DEFAULT 0,
+  last_digest_date TEXT,
   created_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL,
   fail_count INTEGER NOT NULL DEFAULT 0
@@ -427,6 +610,9 @@ class SqlDb {
   async setWatermark(token, watermark) {
     this.sql.exec('UPDATE subscriptions SET watermark = ? WHERE token = ?', watermark, token);
   }
+  async setLastDigestDate(token, dateStr) {
+    this.sql.exec('UPDATE subscriptions SET last_digest_date = ? WHERE token = ?', dateStr, token);
+  }
   async listSubscriptions(limit) {
     return this.sql.exec('SELECT * FROM subscriptions ORDER BY updated_ms ASC LIMIT ?', limit)
       .toArray().map(subRow);
@@ -446,6 +632,7 @@ function subRow(row) {
     cities: parseJsonArray(row.cities),
     types: parseJsonArray(row.types),
     watermark: row.watermark || 0,
+    lastDigestDate: row.last_digest_date || null,
     createdMs: row.created_ms,
     updatedMs: row.updated_ms,
     failCount: row.fail_count || 0,
@@ -512,6 +699,7 @@ export function validateFollows(body) {
   for (const c of cities) {
     if (!c || typeof c.name !== 'string' || !c.name || c.name.length > 60) return 'each city needs a name (<= 60 chars)';
     if (c.county !== undefined && (typeof c.county !== 'string' || c.county.length > 60)) return 'city.county must be a string (<= 60 chars)';
+    if (c.digest !== undefined && typeof c.digest !== 'boolean') return 'city.digest must be a boolean when present';
   }
   if (!Array.isArray(types) || types.length > MAX_TYPES_PER_SUB) {
     return 'types must be an array of at most ' + MAX_TYPES_PER_SUB;
@@ -528,6 +716,14 @@ export class HandelsePushDO {
     this.env = env;
     this.db = new SqlDb(ctx.storage.sql);
     ctx.storage.sql.exec(SQL_SCHEMA);
+    // Migration for Durable Objects created before the morning
+    // digest existed: CREATE TABLE IF NOT EXISTS does not add
+    // columns to an existing table. On a fresh database the column
+    // is already there and the ALTER fails — that failure is the
+    // "already migrated" signal and is ignored.
+    try {
+      ctx.storage.sql.exec('ALTER TABLE subscriptions ADD COLUMN last_digest_date TEXT');
+    } catch (e) { /* column already present */ }
   }
 
   async fetch(request) {
@@ -541,7 +737,8 @@ export class HandelsePushDO {
       if (path === '/__check' && request.method === 'POST') {
         const vapid = await getOrCreateVapid(this.db);
         const summary = await runCheckCycle(this.db, fetch, nowMs, vapid);
-        return jsonResponse(request, { ok: true, ...summary });
+        const digest = await runDigestCycle(this.db, fetch, nowMs, vapid);
+        return jsonResponse(request, { ok: true, ...summary, digest });
       }
       if (path === '/vapid-public-key' && request.method === 'GET') {
         const vapid = await getOrCreateVapid(this.db);
@@ -554,6 +751,7 @@ export class HandelsePushDO {
           ok: true,
           subscriptions: counts.subscriptions,
           pushesSentTotal: await this.db.getCounter('pushesSent'),
+          digestsSentTotal: await this.db.getCounter('digestsSent'),
           feedMaxId: parseInt((await this.db.getMeta('feedMaxId')) || '0', 10) || 0,
           lastRun: lastRunRaw ? JSON.parse(lastRunRaw) : null,
         });

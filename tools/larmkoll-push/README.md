@@ -37,6 +37,41 @@ plus a random bearer token the device keeps.
   subscriptions scanned. Push subscriptions answering **404/410**
   are deleted.
 
+## Morning digest ("Morgonsammanfattning 07:00")
+
+A follow entry may carry `digest: true` for a city. The same
+every-minute cron then also runs `runDigestCycle` after the alarm
+diff:
+
+- **When**: due once Europe/Stockholm passes **07:00** (the window
+  math is done with `Intl` in the Europe/Stockholm zone, DST-safe).
+- **What**: for each digest city, the register is queried per city
+  (`?locationName=…`, because the national 500 may not reach back
+  over a whole busy night), results are fold-matched locally on the
+  parsed city, filtered to events Polisen **published 22:00–07:00**
+  and to the subscription's type filter.
+- **Push**: one per digest city —
+  `{ type:'morning_digest', title: "I natt i {stad}: N händelser",
+  body: <up to 3 most frequent types, e.g. "2× Trafikolycka ·
+  Brand">, url: "/?city={stad}" }`, sent with a per-day-per-city
+  `Topic` so a duplicate would collapse at the push service.
+- **Quiet night = silence.** Zero matching events sends nothing —
+  but the day still counts as processed.
+- **Exactly-once** per subscription per day: the
+  `last_digest_date` column is written only after every digest city
+  of the subscription was processed without failure. A register or
+  push failure leaves the date unmarked and the next minute retries;
+  a 404/410 deletes the subscription as usual.
+- Caps per run: **40 digest pushes, 60 digest city fetches**;
+  overflow defers (unmarked) to a later minute.
+- Storage: `last_digest_date` is part of the schema for new
+  databases; the DO constructor adds it via a guarded
+  `ALTER TABLE` for databases created before the digest existed.
+
+Digest fetches add at most (digest cities) register requests per
+day — one per digest city per day in practice, since the guard
+marks the subscription done at the first post-07:00 run.
+
 ## Quota math (free tier)
 
 Fixed cost: **1,440 cron runs/day** = 1,440 Worker invocations +
@@ -70,14 +105,17 @@ Body: `{ "subscription": <PushSubscription.toJSON()>,
          "types": ["Brand"] }` (`types` optional)
 → `201 { "token": "<64 hex chars>" }`. Re-subscribing the same
 endpoint rotates the token. The watermark starts at the current feed
-maximum.
+maximum. A city entry may add `"digest": true` (boolean) to opt the
+city into the morning digest; anything non-boolean is a 400.
 
 ### `GET /subscriptions/me` (Bearer)
-→ `{ "cities": [...], "types": [...], "createdAt": "..." }`
+→ `{ "cities": [...], "types": [...], "createdAt": "..." }` — city
+entries come back verbatim, digest flags included.
 
 ### `PATCH /subscriptions/me` (Bearer)
 Body `{ "cities": [...] }` and/or `{ "types": [...] }` → the updated
-follow list. This is what the app calls on every follow/unfollow.
+follow list. This is what the app calls on every follow/unfollow
+and on every digest toggle.
 
 ### `DELETE /subscriptions/me` (Bearer)
 Deletes the subscription server-side. Also call the browser's
@@ -87,45 +125,49 @@ Deletes the subscription server-side. Also call the browser's
 Sends a Swedish test notification → `{ "ok": true, "pushStatus": 201 }`.
 
 ### `GET /status`
-→ counts only: `{ ok, subscriptions, pushesSentTotal, feedMaxId,
-lastRun: { at, subs, candidates, matched, pushes, deadSubs, deferred,
-errors, feedEvents } }`.
+→ counts only: `{ ok, subscriptions, pushesSentTotal,
+digestsSentTotal, feedMaxId, lastRun: { at, subs, candidates,
+matched, pushes, deadSubs, deferred, errors, feedEvents } }`.
+`POST /__check` answers with the alarm summary plus a `digest`
+summary object for the same run.
 
 Note for iOS: Web Push requires the app installed to the home screen
 (iOS 16.4+). The app treats an unavailable `PushManager` as "alarms
 not available here" and says so.
 
-## Deploy (one dashboard step — Petri-gated, not yet done)
+## Deploy (done 2026-12-18; digest ships with the next publish)
 
-1. Cloudflare dashboard (account lidarwatch@gmail.com) →
-   **Workers & Pages** → **Create** → **Worker** → **Connect to Git**
-   → the repo/folder holding this package, root directory =
-   `push-worker` (the `wrangler.toml` here names the Worker
-   `larmkoll-push`, declares the `* * * * *` cron and creates the
-   `HandelsePushDO` namespace via its `v1` migration).
-2. Save and deploy. Production URL becomes
-   `https://larmkoll-push.lidarwatch.workers.dev`.
-3. Verify: `GET /status` → `{ "ok": true, ... }` and
-   `GET /vapid-public-key` returns a key (its existence proves the
-   DO self-provisioned VAPID — no secret was set anywhere).
-4. If the app's production origin is not
-   `https://larmkoll.pages.dev`, add it to `APP_ORIGINS` in
-   `worker.js` and confirm `pushApiBase` in the app's `config.js`.
+The worker is **deployed** (git-connected from the migramus-data
+repo, `tools/larmkoll-push`, root directory `push-worker`; the
+`wrangler.toml` here names the Worker `larmkoll-push`, declares the
+`* * * * *` cron and creates the `HandelsePushDO` namespace via its
+`v1` migration) and live at
+`https://larmkoll-push.lidarwatch.workers.dev`. Publishing the
+morning-digest change is the same route as any worker change: copy
+`worker.js` (+ tests) into `tools/larmkoll-push` in migramus-data,
+commit, push — Workers Builds redeploys. The `last_digest_date`
+migration runs itself in the DO constructor on first boot; no
+dashboard step is needed. Verify afterwards: `GET /status` →
+`{ "ok": true, ..., "digestsSentTotal": 0 }` and
+`GET /vapid-public-key` returns a key.
 
 No secrets, no env vars, no KV namespaces to create.
 
 ## Files
 
 - `worker.js` — the whole Worker (API, Durable Object, checker,
-  register parser mirror, VAPID + RFC 8291 push crypto).
+  morning digest, register parser mirror, VAPID + RFC 8291 push
+  crypto).
 - `wrangler.toml` — name, 1-minute cron, DO binding + migration.
 - `test/push.test.mjs` — crypto round-trip (independent RFC 8291
-  decryption), VAPID JWT verification, parser/matching, and the diff
+  decryption), VAPID JWT verification, parser/matching, the diff
   (watermark init, exactly-once pushes, type filter, per-sub cap
-  deferral, dead-subscription cleanup).
+  deferral, dead-subscription cleanup) and the digest (due/not-due,
+  window edges, quiet night, exactly-once, type filter, 410
+  cleanup, failure defers).
 - `test/do.test.mjs` — the DO's HTTP API end to end against a real
-  SQLite database, including "second identical check sends nothing".
+  SQLite database, including "second identical check sends
+  nothing", the digest-flag round-trip and the pre-digest schema
+  migration.
 
-Run tests with `npm test`. **No live push to a real device has been
-sent yet** — that needs the deployed worker and a browser
-subscription, i.e. the deploy step above.
+Run tests with `npm test`.
