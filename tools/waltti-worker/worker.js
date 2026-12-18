@@ -315,6 +315,17 @@ function wVarint(fields, n) {
 
 const WALTTI_MODE_MAP = { BUS: 'bus', TRAM: 'tram', RAIL: 'train', FERRY: 'ferry' };
 
+// GTFS-RT OccupancyStatus (VehiclePosition field 9) → the app's
+// normalised tokens — the same table as gtfsrt.js's
+// occupancyFromStatus, kept local on purpose: the standalone
+// Waltti worker is generated from this file verbatim (minus its
+// imports), so this parser must stay self-contained. 7
+// (NO_DATA_AVAILABLE) maps to null, like an absent field.
+const WALTTI_OCCUPANCY_TOKENS = ['empty', 'many_seats', 'few_seats', 'standing', 'standing', 'full', 'not_accepting', null, 'not_accepting'];
+function walttiOccupancyToken(status) {
+  return status == null ? null : (WALTTI_OCCUPANCY_TOKENS[status] || null);
+}
+
 export function parseWalttiVehicleMessage(topic, buf) {
   const t = parseWalttiTopic(topic);
   if (!t) return null;
@@ -340,6 +351,8 @@ export function parseWalttiVehicleMessage(topic, buf) {
   if (!vehicleId) return null;
   const tsSec = wVarint(vp, 5) ?? headerTs;
   const speedMs = wFloat(pos, 5);
+  const occToken = walttiOccupancyToken(wVarint(vp, 9));
+  const occPct = wVarint(vp, 10);
   return {
     id: `waltti-${t.feed}-${vehicleId}`,
     mode: WALTTI_MODE_MAP[String(t.mode || '').toUpperCase()] || 'bus',
@@ -363,6 +376,12 @@ export function parseWalttiVehicleMessage(topic, buf) {
       : (trip ? wVarint(trip, 6) : null),
     startTime: t.startTime || (trip ? wStr(trip, 2) : null),
     nextStop: wStr(vp, 7) || t.nextStop,
+    // Occupancy (v141): VehiclePosition.occupancy_status (9) and
+    // occupancy_percentage (10), when the feed sends them — the
+    // Waltti/HFP-derived messages are GTFS-RT, so the fields are
+    // read exactly as in gtfsrt.js. Absent → null, never shown.
+    occupancy: occToken,
+    occupancyPct: occToken && occPct != null ? occPct : null,
     updatedAt: tsSec ? new Date(tsSec * 1000).toISOString() : null,
     positionEstimated: false,
     source: 'Waltti',
