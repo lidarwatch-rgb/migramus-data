@@ -1,0 +1,18 @@
+name = "larmkoll-push"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# The freshness core: poll Polisens händelseregister every minute
+# (1,440 runs/day ≈ 1.4% of the free tier's Durable Object request
+# budget) and push new events in followed cities. See README.md for
+# the full quota math.
+[triggers]
+crons = ["* * * * *"]
+
+[[durable_objects.bindings]]
+name = "PUSH_STORE"
+class_name = "HandelsePushDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HandelsePushDO"]
