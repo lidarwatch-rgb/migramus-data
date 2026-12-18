@@ -1,0 +1,9 @@
+name = "entur-reduce"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# Keep the vehicle build warm: the full Entur join runs at most
+# once a minute globally (plus the ~30 s Cache API cycle), never
+# inside a user request.
+[triggers]
+crons = ["* * * * *"]
