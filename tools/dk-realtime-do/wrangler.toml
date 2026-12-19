@@ -1,0 +1,22 @@
+name = "dk-realtime-do"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# Non-secret identifiers only (Dataudveksleren portal popups,
+# see ~/workspace/dk-realtime/CONNECTION.md). The one secret —
+# DK_SIRI_CLIENT_SECRET, the service account's adgangskode —
+# must NEVER be written here: Petri pastes it himself in the
+# Cloudflare dashboard (Workers & Pages -> dk-realtime-do ->
+# Settings -> Variables and Secrets).
+[vars]
+DK_SIRI_TENANT_ID = "f1044067-8c60-4022-98d8-69306c5f7238"
+DK_SIRI_CLIENT_ID = "9def89cd-1a3a-44a5-82fe-df5a91872ad2"
+DK_SIRI_SUBSCRIPTIONS = "{\"788\":\"07fb2248-4663-470c-a687-7623339c1d73\"}"
+
+[[durable_objects.bindings]]
+name = "DK_REALTIME"
+class_name = "DkRealtimeDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DkRealtimeDO"]
