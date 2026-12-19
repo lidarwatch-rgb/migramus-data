@@ -258,10 +258,50 @@ export function parseRegisterEvent(raw) {
   return {
     id: raw.id,
     city,
+    // The register's location.name is the COUNTY (same field the
+    // canonical parser exposes as `county` in events-core.js).
+    county: raw.location && typeof raw.location.name === 'string' ? raw.location.name : null,
     type,
     summary: typeof raw.summary === 'string' ? raw.summary : '',
     publishedMs: parsePublishedMs(raw.datetime),
   };
+}
+
+// ----------------------------------------------------------------
+// Filter groups — an EXACT mirror of the app's feed-utils.js
+// groupForType (same GROUP_RULES, same order, same folded substring
+// matching), so a follow entry's `groups` filter means precisely
+// what the app's filter chips mean. Order matters and is deliberate:
+// - Brand before Brott, because "brand" itself contains the rån
+//   keyword "ran" (b-RAN-d) — "Brand" and "Mordbrand" are fires,
+//   never robberies.
+// - Trafik before Brott, because "Rattfylleri" (drunk driving,
+//   caught in traffic) also contains the Brott keyword "fylleri"
+//   (plain "Fylleri" — public drunkenness — IS a Brott).
+// 'vag' is a valid group id in follow entries (reserved for road
+// traffic data in the app) but no police-register type maps to it,
+// so groupForType never returns it.
+
+export const GROUP_IDS = ['brott', 'brand', 'trafik', 'ovrigt', 'vag'];
+
+const GROUP_RULES = [
+  ['brand', ['brand', 'raddningsinsats']],
+  ['trafik', ['trafik', 'rattfylleri']],
+  ['brott', [
+    'misshandel', 'ran', 'stold', 'inbrott', 'narkotika', 'vapen',
+    'mord', 'drap', 'bedrageri', 'haleri', 'skadegorelse', 'olaga',
+    'hets', 'ofredande', 'brak', 'vald', 'farligt foremal',
+    'overfall', 'antraffat', 'fylleri',
+  ]],
+];
+
+export function groupForType(type) {
+  const t = foldName(type);
+  if (!t) return 'ovrigt';
+  for (const [groupId, keywords] of GROUP_RULES) {
+    for (const kw of keywords) if (t.includes(kw)) return groupId;
+  }
+  return 'ovrigt';
 }
 
 export function eventMatchesSub(ev, citiesFolded, types) {
@@ -271,19 +311,81 @@ export function eventMatchesSub(ev, citiesFolded, types) {
   return true;
 }
 
-export function buildEventPayload(ev) {
+// ----------------------------------------------------------------
+// Follow entries v3. An entry is { name, kind?, groups?, quiet?,
+// digest?, county? }:
+// - kind 'city' (the default) matches on the folded parsed city, as
+//   always; kind 'county' matches when the event's county (the
+//   register's location.name) equals the entry name exactly.
+// - groups, when present and non-empty, restricts THIS entry to
+//   events whose groupForType(type) is listed. Absent/empty = all.
+// - quiet:true marks the entry for quiet hours (see below).
+// The legacy per-subscription `types` filter still applies globally,
+// on top of every entry.
+
+export function entryKind(entry) {
+  return entry && entry.kind === 'county' ? 'county' : 'city';
+}
+
+export function entryMatchesEvent(entry, ev) {
+  if (!entry || typeof entry.name !== 'string' || !entry.name) return false;
+  if (entryKind(entry) === 'county') {
+    if (!ev.county || ev.county !== entry.name) return false;
+  } else {
+    if (!ev.city || foldName(ev.city) !== foldName(entry.name)) return false;
+  }
+  if (Array.isArray(entry.groups) && entry.groups.length) {
+    if (!entry.groups.includes(groupForType(ev.type))) return false;
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------
+// Quiet hours: 23:00–06:00 Europe/Stockholm. During them, an event
+// that matches a subscription ONLY through quiet:true entries is
+// held (no push) unless it is major. Held events are deliberately
+// processed — the watermark advances past them exactly as for
+// non-matching events; they are not retried when quiet hours end.
+// Note: held events published 22:00–07:00 still surface in the
+// morning digest (the digest reads the register window itself), so
+// a quiet+digest user loses nothing.
+//
+// "Major" is deliberately conservative — a short, explicit list:
+// any fire (group 'brand'), or a folded type mentioning murder,
+// manslaughter, an explosion or a shooting. Anything not clearly
+// major is treated as minor and held.
+
+const MAJOR_TYPE_KEYWORDS = ['mord', 'drap', 'explosion', 'skottlossning'];
+
+export function isMajorEvent(ev) {
+  if (!ev) return false;
+  if (groupForType(ev.type) === 'brand') return true;
+  const t = foldName(ev.type);
+  return MAJOR_TYPE_KEYWORDS.some((kw) => t.includes(kw));
+}
+
+export function isQuietHour(nowMs) {
+  const hour = stockholmParts(nowMs).hour;
+  return hour >= 23 || hour < 6;
+}
+
+export function buildEventPayload(ev, entry) {
   const snippet = ev.summary.length > SUMMARY_SNIPPET
     ? ev.summary.slice(0, SUMMARY_SNIPPET - 1).trimEnd() + '…'
     : ev.summary;
+  const isCounty = entryKind(entry) === 'county';
+  const place = ev.city || (isCounty ? entry.name : ev.city);
   return {
     type: 'police_event',
     v: 1,
     eventId: ev.id,
     city: ev.city,
     eventType: ev.type,
-    title: ev.type + ' i ' + ev.city,
+    title: ev.type + ' i ' + place,
     body: snippet,
-    url: '/?city=' + encodeURIComponent(ev.city),
+    url: isCounty
+      ? '/?county=' + encodeURIComponent(entry.name)
+      : '/?city=' + encodeURIComponent(ev.city),
   };
 }
 
@@ -295,7 +397,8 @@ export function buildEventPayload(ev) {
 // defers the rest to the next minute instead of dropping them.
 
 export async function runCheckCycle(db, fetchImpl, nowMs, vapid) {
-  const summary = { subs: 0, candidates: 0, matched: 0, pushes: 0, deadSubs: 0, deferred: 0, errors: 0, feedEvents: 0 };
+  const summary = { subs: 0, candidates: 0, matched: 0, held: 0, pushes: 0, deadSubs: 0, deferred: 0, errors: 0, feedEvents: 0 };
+  const quietNow = isQuietHour(nowMs);
 
   let rawFeed = null;
   try {
@@ -334,7 +437,7 @@ export async function runCheckCycle(db, fetchImpl, nowMs, vapid) {
       if (feedMaxId) await db.setWatermark(sub.token, feedMaxId);
       continue;
     }
-    const citiesFolded = new Set((sub.cities || []).map((c) => foldName(c && c.name)));
+    const entries = sub.cities || [];
     const types = sub.types || [];
     let watermark = sub.watermark;
     let subPushes = 0;
@@ -344,13 +447,26 @@ export async function runCheckCycle(db, fetchImpl, nowMs, vapid) {
       if (ev.id <= sub.watermark) continue;
       if (ev.id <= watermark) continue;
       summary.candidates++;
-      if (!eventMatchesSub(ev, citiesFolded, types)) { watermark = ev.id; continue; }
+      // Entry-based matching: at least one follow entry must match
+      // (place + the entry's groups), and the legacy per-sub types
+      // filter must pass.
+      if (types.length && !types.includes(ev.type)) { watermark = ev.id; continue; }
+      const matching = entries.filter((e) => entryMatchesEvent(e, ev));
+      if (!matching.length) { watermark = ev.id; continue; }
       summary.matched++;
+      // Quiet hours: if every matching entry is quiet and the event
+      // is not major, it is held — processed (watermark advances)
+      // but never pushed. A single non-quiet matching entry, or a
+      // major event, pushes normally.
+      const pushable = (quietNow && !isMajorEvent(ev))
+        ? matching.filter((e) => e.quiet !== true)
+        : matching;
+      if (!pushable.length) { summary.held++; watermark = ev.id; continue; }
       if (pushesSent >= MAX_PUSHES_PER_RUN || subPushes >= MAX_PUSHES_PER_SUB_PER_RUN) {
         summary.deferred++;
         break; // watermark stays before this event; retried next minute
       }
-      const status = await sendPush(fetchImpl, sub, buildEventPayload(ev), vapid, 'ev' + ev.id, nowMs);
+      const status = await sendPush(fetchImpl, sub, buildEventPayload(ev, pushable[0]), vapid, 'ev' + ev.id, nowMs);
       pushesSent++;
       subPushes++;
       if (status === 404 || status === 410) {
@@ -497,13 +613,22 @@ export async function runDigestCycle(db, fetchImpl, nowMs, vapid) {
         if (resp && resp.status === 200) {
           const data = await resp.json();
           if (Array.isArray(data)) {
+            // City entries fold-match on the parsed city, as always;
+            // county entries match on the parsed county exactly.
+            // The entry's groups filter applies on top of the
+            // subscription's legacy types filter. (Quiet does not
+            // affect the digest: it sends at 07:00, outside quiet
+            // hours.)
             const folded = foldName(city.name);
+            const isCounty = entryKind(city) === 'county';
             nightEvents = [];
             for (const raw of data) {
               const ev = parseRegisterEvent(raw);
-              if (!ev || !ev.city || foldName(ev.city) !== folded) continue;
+              if (!ev) continue;
+              if (isCounty ? ev.county !== city.name : (!ev.city || foldName(ev.city) !== folded)) continue;
               if (ev.publishedMs === null || ev.publishedMs < win.startMs || ev.publishedMs >= win.endMs) continue;
               if (types.length && !types.includes(ev.type)) continue;
+              if (Array.isArray(city.groups) && city.groups.length && !city.groups.includes(groupForType(ev.type))) continue;
               nightEvents.push(ev);
             }
           }
@@ -700,6 +825,14 @@ export function validateFollows(body) {
     if (!c || typeof c.name !== 'string' || !c.name || c.name.length > 60) return 'each city needs a name (<= 60 chars)';
     if (c.county !== undefined && (typeof c.county !== 'string' || c.county.length > 60)) return 'city.county must be a string (<= 60 chars)';
     if (c.digest !== undefined && typeof c.digest !== 'boolean') return 'city.digest must be a boolean when present';
+    if (c.kind !== undefined && c.kind !== 'city' && c.kind !== 'county') return 'city.kind must be "city" or "county" when present';
+    if (c.groups !== undefined) {
+      if (!Array.isArray(c.groups) || c.groups.length > 5) return 'city.groups must be an array of at most 5 group ids';
+      for (const g of c.groups) {
+        if (typeof g !== 'string' || !GROUP_IDS.includes(g)) return 'city.groups entries must be group ids (brott, brand, trafik, ovrigt, vag)';
+      }
+    }
+    if (c.quiet !== undefined && typeof c.quiet !== 'boolean') return 'city.quiet must be a boolean when present';
   }
   if (!Array.isArray(types) || types.length > MAX_TYPES_PER_SUB) {
     return 'types must be an array of at most ' + MAX_TYPES_PER_SUB;

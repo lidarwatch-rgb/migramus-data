@@ -14,7 +14,9 @@ import {
   encryptPushPayload, parseRegisterEvent, parsePublishedMs, eventMatchesSub,
   buildEventPayload, runCheckCycle, validatePushSubscription, validateFollows,
   runDigestCycle, digestWindow, buildDigestPayload,
+  groupForType, isMajorEvent, isQuietHour, entryMatchesEvent,
 } from '../worker.js';
+import { normaliseEvent } from '../../functions/_lib/events-core.js';
 
 const subtle = crypto.subtle;
 const enc = new TextEncoder();
@@ -65,13 +67,13 @@ async function decryptPush(uaPrivateKey, uaPublicBytes, authBytes, body) {
   return plain.slice(0, plain.length - 1);
 }
 
-function rawEvent(id, time, type, city, summary) {
+function rawEvent(id, time, type, city, summary, county) {
   return {
     id, datetime: '2026-12-18 ' + time + ' +01:00',
     name: `18 december ${time.slice(0, 5).replace(':', '.')}, ${type}, ${city}`,
     summary: summary || 'Sammanfattning från Polisen.',
     url: '/aktuellt/handelser/x/', type,
-    location: { name: 'Västerbottens län', gps: '64.0,20.0' },
+    location: { name: county || 'Västerbottens län', gps: '64.0,20.0' },
   };
 }
 
@@ -421,4 +423,114 @@ test('digest: register failure leaves the day unmarked so the next minute retrie
   assert.equal(s.pushes, 0);
   assert.equal(s.errors, 1);
   assert.equal(db.subs.get('d1').lastDigestDate, null, 'not marked: the digest is deferred, not dropped');
+});
+
+// ---------- v3: county follows, group filters, quiet hours ----------
+
+test('v3: isQuietHour follows Europe/Stockholm 23:00–06:00, DST included', () => {
+  assert.equal(isQuietHour(Date.parse('2026-12-18T22:30:00Z')), true, '23:30 CET is quiet');
+  assert.equal(isQuietHour(Date.parse('2026-12-18T21:30:00Z')), false, '22:30 CET is not');
+  assert.equal(isQuietHour(Date.parse('2026-12-19T04:30:00Z')), true, '05:30 CET is quiet');
+  assert.equal(isQuietHour(Date.parse('2026-12-19T05:30:00Z')), false, '06:30 CET is not');
+  assert.equal(isQuietHour(Date.parse('2026-07-01T21:30:00Z')), true, '23:30 CEST is quiet');
+  assert.equal(isQuietHour(Date.parse('2026-07-01T20:30:00Z')), false, '22:30 CEST is not');
+});
+
+test('v3: isMajorEvent — fire and the explicit major list only', () => {
+  assert.equal(isMajorEvent({ type: 'Brand' }), true);
+  assert.equal(isMajorEvent({ type: 'Brand i byggnad' }), true);
+  assert.equal(isMajorEvent({ type: 'Mord/dråp, försök' }), true);
+  assert.equal(isMajorEvent({ type: 'Explosion' }), true);
+  assert.equal(isMajorEvent({ type: 'Skottlossning' }), true);
+  assert.equal(isMajorEvent({ type: 'Stöld' }), false);
+  assert.equal(isMajorEvent({ type: 'Trafikolycka' }), false);
+  assert.equal(isMajorEvent({ type: 'Narkotikabrott' }), false);
+  assert.equal(isMajorEvent(null), false);
+});
+
+test('v3: entryMatchesEvent — county kind, group restriction, folded city', () => {
+  const ev = { city: 'Umeå', county: 'Västerbottens län', type: 'Stöld' };
+  assert.equal(entryMatchesEvent({ name: 'Västerbottens län', kind: 'county' }, ev), true);
+  assert.equal(entryMatchesEvent({ name: 'Norrbottens län', kind: 'county' }, ev), false);
+  assert.equal(entryMatchesEvent({ name: 'Umeå' }, ev), true);
+  assert.equal(entryMatchesEvent({ name: 'umea' }, ev), true, 'city matching folds diacritics and case');
+  assert.equal(entryMatchesEvent({ name: 'Umeå', groups: ['brand'] }, ev), false, 'Stöld is brott, not brand');
+  assert.equal(entryMatchesEvent({ name: 'Umeå', groups: ['brott'] }, ev), true);
+  assert.equal(entryMatchesEvent({ name: 'Umeå', groups: [] }, ev), true, 'empty groups = all groups');
+  assert.equal(entryMatchesEvent({ name: 'Umeå', groups: ['vag'] }, ev), false, 'the reserved vag group matches nothing the register sends');
+});
+
+test('v3: validateFollows accepts the v3 fields and rejects bad ones', () => {
+  assert.equal(validateFollows({ cities: [{ name: 'Västerbottens län', kind: 'county' }] }), null);
+  assert.equal(validateFollows({ cities: [{ name: 'Skellefteå', groups: ['brand', 'brott'], quiet: true }] }), null);
+  assert.ok(validateFollows({ cities: [{ name: 'Skellefteå', kind: 'region' }] }), 'unknown kind rejected');
+  assert.ok(validateFollows({ cities: [{ name: 'Skellefteå', groups: ['fel-grupp'] }] }), 'unknown group id rejected');
+  assert.ok(validateFollows({ cities: [{ name: 'Skellefteå', groups: ['brand', 'brott', 'trafik', 'ovrigt', 'vag', 'brand'] }] }), 'more than 5 groups rejected');
+  assert.ok(validateFollows({ cities: [{ name: 'Skellefteå', quiet: 'yes' }] }), 'non-boolean quiet rejected');
+});
+
+test('v3: quiet hours hold a minor event (watermark advances, no push); a fire still pushes', async () => {
+  const db = new MemDb();
+  const keys = await makeSubscriptionKeys();
+  const maxId = Math.max(...feedFixture.map((e) => e.id));
+  db.addSub({ token: 'tq', endpoint: 'https://push.example/tq', p256dh: keys.p256dh, auth: keys.auth, cities: [{ name: 'Skellefteå', quiet: true }], watermark: maxId });
+  const feedRef = { feed: [rawEvent(maxId + 1, '23:39:00', 'Narkotikabrott', 'Skellefteå'), ...feedFixture] };
+  const pushes = [];
+  const vapid = await getOrCreateVapid(db);
+  const fetchImpl = makeFetch(feedRef, pushes);
+  const nightMs = Date.parse('2026-12-18T22:30:00Z'); // 23:30 Stockholm
+
+  const s1 = await runCheckCycle(db, fetchImpl, nightMs, vapid);
+  assert.equal(s1.pushes, 0, 'a minor event is held during quiet hours');
+  assert.equal(s1.held, 1);
+  assert.equal(pushes.length, 0);
+  assert.equal(db.subs.get('tq').watermark, maxId + 1, 'held events are processed, not retried after 06:00');
+
+  feedRef.feed = [rawEvent(maxId + 2, '23:44:00', 'Brand', 'Skellefteå'), ...feedRef.feed];
+  const s2 = await runCheckCycle(db, fetchImpl, nightMs, vapid);
+  assert.equal(s2.pushes, 1, 'Brand is major and pushes even in quiet hours');
+  assert.equal(pushes.length, 1);
+});
+
+test('v3: a non-quiet entry on the same subscription still pushes at night', async () => {
+  const db = new MemDb();
+  const keys = await makeSubscriptionKeys();
+  const maxId = Math.max(...feedFixture.map((e) => e.id));
+  db.addSub({ token: 'tm', endpoint: 'https://push.example/tm', p256dh: keys.p256dh, auth: keys.auth, cities: [{ name: 'Skellefteå', quiet: true }, { name: 'Skellefteå' }], watermark: maxId });
+  const feedRef = { feed: [rawEvent(maxId + 1, '23:39:00', 'Narkotikabrott', 'Skellefteå'), ...feedFixture] };
+  const pushes = [];
+  const vapid = await getOrCreateVapid(db);
+  const s = await runCheckCycle(db, makeFetch(feedRef, pushes), Date.parse('2026-12-18T22:30:00Z'), vapid);
+  assert.equal(s.pushes, 1, 'one non-quiet matching entry is enough to push');
+});
+
+test('v3: a county follow pushes for any city in the county, with a county deep link', async () => {
+  const db = new MemDb();
+  const keys = await makeSubscriptionKeys();
+  const maxId = Math.max(...feedFixture.map((e) => e.id));
+  db.addSub({ token: 'tc', endpoint: 'https://push.example/tc', p256dh: keys.p256dh, auth: keys.auth, cities: [{ name: 'Västerbottens län', kind: 'county' }], watermark: maxId });
+  const feedRef = { feed: [rawEvent(maxId + 1, '19:39:00', 'Stöld', 'Umeå'), ...feedFixture] };
+  const pushes = [];
+  const vapid = await getOrCreateVapid(db);
+  const s = await runCheckCycle(db, makeFetch(feedRef, pushes), Date.now(), vapid);
+  assert.equal(s.pushes, 1);
+  const plain = await decryptPush(keys.privateKey, keys.publicBytes, keys.authBytes, pushes[0].opts.body);
+  const payload = JSON.parse(new TextDecoder().decode(plain));
+  assert.equal(payload.url, '/?county=' + encodeURIComponent('Västerbottens län'));
+});
+
+test('v3: a group-restricted follow is only woken by its groups', async () => {
+  const db = new MemDb();
+  const keys = await makeSubscriptionKeys();
+  const maxId = Math.max(...feedFixture.map((e) => e.id));
+  db.addSub({ token: 'tg', endpoint: 'https://push.example/tg', p256dh: keys.p256dh, auth: keys.auth, cities: [{ name: 'Skellefteå', groups: ['brand'] }], watermark: maxId });
+  const feedRef = { feed: [rawEvent(maxId + 1, '19:39:00', 'Narkotikabrott', 'Skellefteå'), ...feedFixture] };
+  const pushes = [];
+  const vapid = await getOrCreateVapid(db);
+  const fetchImpl = makeFetch(feedRef, pushes);
+  const s1 = await runCheckCycle(db, fetchImpl, Date.now(), vapid);
+  assert.equal(s1.pushes, 0, 'Narkotikabrott is brott — outside the brand-only restriction');
+  feedRef.feed = [rawEvent(maxId + 2, '19:44:00', 'Brand', 'Skellefteå'), ...feedRef.feed];
+  const s2 = await runCheckCycle(db, fetchImpl, Date.now(), vapid);
+  assert.equal(s2.pushes, 1, 'Brand is inside the restriction');
 });
