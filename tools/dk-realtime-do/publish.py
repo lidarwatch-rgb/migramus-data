@@ -92,7 +92,7 @@ def main():
     status, tree = api('POST', f'/repos/{OWNER}/{REPO}/git/trees',
                        {'base_tree': base_tree, 'tree': tree_entries})
     status, commit = api('POST', f'/repos/{OWNER}/{REPO}/git/commits',
-                         {'message': 'Add dk-realtime-do Worker (Danish SIRI-ET realtime via Dataudveksleren AMQP)',
+                         {'message': 'dk-realtime-do: handshake phase tracing in /status, opened-gated socket transport, attach field fix',
                           'tree': tree['sha'], 'parents': [head_sha]})
     status, updated = api('PATCH', f'/repos/{OWNER}/{REPO}/git/refs/heads/main',
                           {'sha': commit['sha']})

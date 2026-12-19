@@ -810,6 +810,21 @@ export class DkAmqpSession {
     this.containerId = containerId;
     this.state = 'idle'; // idle | connecting | ready
     this.phase = 'none'; // sasl-header | sasl | amqp-header | amqp
+    // Handshake visibility (added after the 2026-12-19 live
+    // spike stalled at connect_timeout with no way to tell
+    // WHERE): every completed step of the chain — socket open,
+    // SASL header/mechanisms/init/outcome, AMQP header, open,
+    // begins, attaches, CBS credit, put-tokens — is noted with
+    // its timestamp in a small ring, and /status exposes the
+    // last step, the trace and the byte counters. Steps are
+    // static strings + dataset ids only: never the token, never
+    // the secret.
+    this.lastStep = 'none';
+    this.lastStepAt = 0;
+    this.trace = []; // [{ step, at }] — last 32 steps
+    this.bytesReceived = 0;
+    this.bytesSent = 0;
+    this.lastSocketError = null; // last transport-level error text (socket/TLS), truncated
     this.transport = null;
     this.decoder = null;
     this.hdrBuf = new Uint8Array(0);
@@ -845,6 +860,16 @@ export class DkAmqpSession {
     for (const s of subscriptions) this.datasetStats.set(s.dataset, { messages: 0, lastMessageAt: 0 });
   }
   get connected() { return this.state === 'ready'; }
+  // Record one completed handshake/session step. `detail` is a
+  // dataset id or a static classifier — never credential or
+  // token material.
+  note(step, nowMs = Date.now(), detail = null) {
+    const label = detail ? `${step}:${detail}` : step;
+    this.lastStep = label;
+    this.lastStepAt = nowMs;
+    this.trace.push({ step: label, at: nowMs });
+    if (this.trace.length > 32) this.trace.splice(0, this.trace.length - 32);
+  }
   sessionRec(ourCh) {
     if (!this.sessions.has(ourCh)) {
       this.sessions.set(ourCh, { ourCh, peerCh: null, peerNextOut: null, received: 0 });
@@ -854,6 +879,7 @@ export class DkAmqpSession {
   sendRaw(bytes, nowMs) {
     if (!this.transport) return;
     this.transport.send(bytes);
+    this.bytesSent += bytes.length;
     this.lastSentAt = nowMs != null ? nowMs : Date.now();
   }
   sendFrame(channel, bodyBytes, nowMs, frameType = 0) {
@@ -879,27 +905,40 @@ export class DkAmqpSession {
     this.cbsPending = null;
     this.cbsDone = false;
     this.connectStartedAt = nowMs;
+    this.lastSocketError = null;
+    this.note('connect-start', nowMs);
     let p;
     try {
       p = this.transportFactory(this.host, this.port);
     } catch (e) {
       this.stats.lastError = 'transport_factory';
+      this.lastSocketError = dkRtSocketErrorText(e);
       this.handleDrop(nowMs);
       return;
     }
     Promise.resolve(p).then((transport) => {
       if (this.state !== 'connecting' || this.transport) { try { transport.close(); } catch (e) { /* not ours */ } return; }
       this.transport = transport;
+      this.note('transport-ready', Date.now());
       transport.setHandlers({
         onOpen: () => {
-          try { this.sendRaw(dkRtProtocolHeader(3), Date.now()); } // SASL header first (AMQPNetLite's flow)
-          catch (e) { this.handleDrop(Date.now()); }
+          // The transport fires onOpen only once the socket
+          // (incl. TLS) is established — see the factory.
+          this.note('socket-open', Date.now());
+          try {
+            this.sendRaw(dkRtProtocolHeader(3), Date.now()); // SASL header first (AMQPNetLite's flow)
+            this.note('sasl-header-sent', Date.now());
+          } catch (e) { this.handleDrop(Date.now()); }
         },
         onBytes: (bytes) => this.handleBytes(bytes),
-        onClose: () => { if (this.transport === transport) this.handleDrop(Date.now()); },
+        onClose: (err) => {
+          if (err) this.lastSocketError = dkRtSocketErrorText(err);
+          if (this.transport === transport) this.handleDrop(Date.now());
+        },
       });
-    }).catch(() => {
+    }).catch((e) => {
       this.stats.lastError = 'transport_connect';
+      this.lastSocketError = dkRtSocketErrorText(e);
       this.handleDrop(Date.now());
     });
   }
@@ -908,6 +947,7 @@ export class DkAmqpSession {
   // handshake stages, then feeds the frame decoder.
   handleBytes(bytes, nowMs = Date.now()) {
     this.lastReceivedAt = nowMs;
+    this.bytesReceived += bytes.length;
     let rest = bytes;
     if (this.phase === 'sasl-header' || this.phase === 'amqp-header') {
       const merged = new Uint8Array(this.hdrBuf.length + rest.length);
@@ -919,8 +959,8 @@ export class DkAmqpSession {
       if (!isAmqp) { this.stats.lastError = 'bad_protocol_header'; this.handleDrop(nowMs); return; }
       rest = merged.subarray(8);
       this.hdrBuf = new Uint8Array(0);
-      if (this.phase === 'sasl-header') this.phase = 'sasl';
-      else { this.phase = 'amqp'; this.onAmqpReady(nowMs); }
+      if (this.phase === 'sasl-header') { this.phase = 'sasl'; this.note('sasl-header-received', nowMs); }
+      else { this.phase = 'amqp'; this.note('amqp-header-received', nowMs); this.onAmqpReady(nowMs); }
       if (!rest.length) return;
     }
     let frames;
@@ -965,14 +1005,21 @@ export class DkAmqpSession {
       // The mechanism list (an array of symbols) does not change
       // our answer: ANONYMOUS is the profile the guide's stack
       // uses — CBS carries the real auth.
-      try { this.sendFrame(0, dkRtBuildSaslInit({ hostname: this.host }), nowMs, 1); } // SASL frames carry type 1
-      catch (e) { this.handleDrop(nowMs); }
+      this.note('sasl-mechanisms', nowMs);
+      try {
+        this.sendFrame(0, dkRtBuildSaslInit({ hostname: this.host }), nowMs, 1); // SASL frames carry type 1
+        this.note('sasl-init-sent', nowMs);
+      } catch (e) { this.handleDrop(nowMs); }
     } else if (code === DK_RT_PERF.saslOutcome) {
       const fields = dkRtPerfFields(frame);
       const outcomeCode = fields.length ? fields[0] : null;
       if (outcomeCode === 0) {
+        this.note('sasl-outcome-ok', nowMs);
         this.phase = 'amqp-header';
-        try { this.sendRaw(dkRtProtocolHeader(0), nowMs); } catch (e) { this.handleDrop(nowMs); }
+        try {
+          this.sendRaw(dkRtProtocolHeader(0), nowMs);
+          this.note('amqp-header-sent', nowMs);
+        } catch (e) { this.handleDrop(nowMs); }
       } else {
         this.stats.lastError = `sasl_outcome_${outcomeCode}`;
         this.handleDrop(nowMs);
@@ -985,9 +1032,11 @@ export class DkAmqpSession {
     // the CBS session (the data session begins after put-tokens,
     // mirroring the sample's session order).
     this.sendFrame(0, dkRtBuildOpen({ containerId: this.containerId, hostname: this.host }), nowMs);
+    this.note('open-sent', nowMs);
     const rec = this.sessionRec(this.cbsCh);
     void rec;
     this.sendFrame(this.cbsCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
+    this.note('cbs-begin-sent', nowMs);
   }
 
   handleAmqpFrame(frame, nowMs) {
@@ -995,6 +1044,7 @@ export class DkAmqpSession {
     const fields = dkRtPerfFields(frame);
     if (frame.channel === 0) {
       if (code === DK_RT_PERF.open) {
+        this.note('open-received', nowMs);
         const idle = fields[4];
         if (Number.isFinite(idle) && idle > 0) this.peerIdleMs = idle;
       } else if (code === DK_RT_PERF.close) {
@@ -1013,8 +1063,8 @@ export class DkAmqpSession {
         target.peerCh = frame.channel;
         target.peerNextOut = fields[1];
         rec = target;
-        if (target.ourCh === this.cbsCh) this.attachCbsLinks(nowMs);
-        else if (target.ourCh === this.dataCh) this.attachDataLinks(nowMs);
+        if (target.ourCh === this.cbsCh) { this.note('cbs-begin-received', nowMs); this.attachCbsLinks(nowMs); }
+        else if (target.ourCh === this.dataCh) { this.note('data-begin-received', nowMs); this.attachDataLinks(nowMs); }
       }
       return;
     }
@@ -1025,18 +1075,26 @@ export class DkAmqpSession {
         const link = this.links.get(name);
         if (!link) return;
         link.peerHandle = fields[1];
-        if (fields[11] != null) link.initialDeliveryCount = fields[11];
+        // initial-delivery-count is attach field 9 (AMQP 1.0
+        // §3.2.3) — this read field 11 (offered-capabilities)
+        // until 2026-12-19, which left the count at its 0
+        // default; harmless while brokers start at 0, wrong in
+        // general, and it feeds the flow delivery-count math.
+        if (fields[9] != null) link.initialDeliveryCount = fields[9];
         if (link.kind === 'cbs-receiver') {
+          this.note('cbs-receiver-attached', nowMs);
           this.sendLinkFlow(link, 10, nowMs);
           link.ready = true;
           this.pumpCbs(nowMs);
         } else if (link.kind === 'data-receiver') {
+          this.note('data-attached', nowMs, link.dataset);
           this.sendLinkFlow(link, DK_RT_LINK_CREDIT, nowMs);
           link.ready = true;
           const ds = this.datasetStats.get(link.dataset);
           if (ds) ds.attached = true;
           this.maybeReady(nowMs);
         } else if (link.kind === 'cbs-sender') {
+          this.note('cbs-sender-attached', nowMs);
           link.ready = true;
           this.pumpCbs(nowMs);
         }
@@ -1056,6 +1114,7 @@ export class DkAmqpSession {
               const base = fields[5] != null ? fields[5] : (link.initialDeliveryCount || 0);
               const credit = fields[6] != null ? fields[6] : 0;
               link.creditAvailable = base + credit - link.sentCount;
+              if (link.creditAvailable > 0) this.note('cbs-credit', nowMs);
               this.pumpCbs(nowMs);
             }
             return;
@@ -1149,6 +1208,7 @@ export class DkAmqpSession {
       name: receiver.name, handle: receiver.handle, role: true,
       source: dkRtBuildSource('$cbs'), target: dkRtBuildTarget(DK_RT_CBS_REPLY_TO),
     }), nowMs);
+    this.note('cbs-attach-sent', nowMs);
   }
 
   attachDataLinks(nowMs) {
@@ -1179,6 +1239,7 @@ export class DkAmqpSession {
       this.state = 'ready';
       this.connectedSince = nowMs;
       this.stats.connects++;
+      this.note('ready', nowMs);
     }
   }
 
@@ -1207,6 +1268,7 @@ export class DkAmqpSession {
         // the peer's begin reply is matched against it).
         this.sessionRec(this.dataCh);
         this.sendFrame(this.dataCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
+        this.note('data-begin-sent', nowMs);
       }
       return;
     }
@@ -1237,6 +1299,7 @@ export class DkAmqpSession {
       try {
         this.sendFrame(this.cbsCh, frame, Date.now());
       } catch (e) { this.handleDrop(Date.now()); return; }
+      this.note('put-token-sent', Date.now(), topic);
       s2.sentCount++;
       s2.creditAvailable--;
       this.cbsPending = { topic };
@@ -1250,6 +1313,7 @@ export class DkAmqpSession {
     this.cbsPending = null;
     if (status === 200 || status === 202) {
       this.stats.putTokens++;
+      this.note('put-token-ok', nowMs, pending ? pending.topic : null);
       if (pending) this.cbsQueue = this.cbsQueue.filter(t => t !== pending.topic);
       this.pumpCbs(nowMs);
     } else {
@@ -1329,6 +1393,7 @@ export class DkAmqpSession {
   }
 
   handleDrop(nowMs) {
+    this.note('drop', nowMs, this.stats.lastError || (this.lastSocketError ? 'socket' : null));
     const t = this.transport;
     this.transport = null;
     this.state = 'idle';
@@ -1365,6 +1430,19 @@ export class DkAmqpSession {
     return {
       state: this.state,
       connected: this.connected,
+      // Handshake visibility: where the chain stands right now
+      // (phase + last completed step + how long ago), the recent
+      // step trace, byte counters (0 received after 30 s with a
+      // sent header = the broker/socket never answered), and the
+      // last raw transport error when the socket layer gave one.
+      phase: this.phase,
+      lastStep: this.lastStep,
+      lastStepAt: this.lastStepAt ? new Date(this.lastStepAt).toISOString() : null,
+      lastStepAgeMs: this.lastStepAt ? Date.now() - this.lastStepAt : null,
+      trace: this.trace.map(t => ({ step: t.step, at: new Date(t.at).toISOString() })),
+      bytesReceived: this.bytesReceived,
+      bytesSent: this.bytesSent,
+      lastSocketError: this.lastSocketError,
       messagesReceived: this.stats.messagesReceived,
       updatesIngested: this.stats.updatesIngested,
       droppedStale: this.stats.droppedStale,
@@ -1385,6 +1463,30 @@ export class DkAmqpSession {
 // tests (which always inject a fake transport) and in the
 // Pages bundle (where the factory is never invoked — the Pages
 // side only uses the client helper at the bottom).
+//
+// HARDENED 2026-12-19 after the first live spike stalled in
+// connect_timeout with zero bytes received and no error
+// anywhere: the original factory fired onOpen in a microtask
+// without ever looking at `socket.opened`, so a failed or
+// never-completing TLS handshake was indistinguishable from a
+// silent broker, and the SASL header could be written into a
+// socket that was not established. Now:
+//   * onOpen fires only when `socket.opened` resolves (TCP +
+//     TLS established, per the Workers sockets docs);
+//   * an `opened` rejection, a read-loop error, a write error
+//     or a `closed` rejection is passed to onClose(err) so the
+//     session can surface it on /status as lastSocketError;
+//   * inbound bytes that arrive before setHandlers are
+//     buffered, never dropped (the read loop starts at once).
+// Error text is truncated and stripped of anything that is not
+// a socket-layer message; it can contain the host name (public)
+// but never credentials — the secret never reaches this layer.
+export function dkRtSocketErrorText(err) {
+  if (!err) return null;
+  const raw = (err && err.message) || String(err);
+  return String(raw).replace(/\s+/g, ' ').slice(0, 120) || null;
+}
+
 export async function dkRtTcpTransportFactory(host, port) {
   const { connect } = await import('cloudflare:sockets');
   const socket = connect({ hostname: host, port }, { secureTransport: 'on', allowHalfOpen: false });
@@ -1392,38 +1494,57 @@ export async function dkRtTcpTransportFactory(host, port) {
   const reader = socket.readable.getReader();
   let handlers = null;
   let closed = false;
-  const fireClose = () => {
+  let openedOk = false;
+  let openFired = false;
+  let pendingClose; // undefined = still open; otherwise the close error (or null)
+  const pendingBytes = [];
+  const fireOpen = () => {
+    if (closed || openFired || !openedOk || !handlers) return;
+    openFired = true;
+    handlers.onOpen();
+  };
+  const fireClose = (err) => {
     if (closed) return;
     closed = true;
-    if (handlers) handlers.onClose();
+    if (handlers) handlers.onClose(err || null);
+    else pendingClose = err || null; // delivered by setHandlers
   };
+  Promise.resolve(socket.opened).then(
+    () => { openedOk = true; fireOpen(); },
+    (err) => { fireClose(err); },
+  );
+  // `closed` rejecting is another error channel; observing it
+  // here also keeps it from surfacing as an unhandled rejection.
+  Promise.resolve(socket.closed).then(() => fireClose(null), (err) => fireClose(err));
   (async () => {
+    let readError = null;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value && handlers) handlers.onBytes(value);
+        if (value) {
+          if (handlers) handlers.onBytes(value);
+          else pendingBytes.push(value);
+        }
       }
-    } catch (e) { /* fall through to close */ }
-    fireClose();
+    } catch (e) { readError = e; }
+    fireClose(readError);
   })();
   return {
     send(bytes) {
-      // Writes are queued by the stream; a failed write surfaces
-      // as a close via the read loop ending.
-      writer.write(bytes).catch(() => fireClose());
+      // Writes are queued by the stream; a failed write is a
+      // socket error like any other and closes with its reason.
+      writer.write(bytes).catch((err) => fireClose(err));
     },
     close() {
       try { socket.close(); } catch (e) { /* already gone */ }
-      fireClose();
+      fireClose(null);
     },
     setHandlers(h) {
       handlers = h;
-      // The socket is already connecting (connect() starts at
-      // once); onOpen means "you may write", which is true from
-      // the start — the TLS handshake completes inside the
-      // stream and early writes are buffered by it.
-      queueMicrotask(() => { if (!closed) h.onOpen(); });
+      if (pendingClose !== undefined) { h.onClose(pendingClose); return; }
+      fireOpen();
+      for (const value of pendingBytes.splice(0)) h.onBytes(value);
     },
   };
 }

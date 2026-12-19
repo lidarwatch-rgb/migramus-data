@@ -72,6 +72,20 @@ needs no code change.
 
 ## Live spike checklist (first real connection)
 
+The first spike (2026-12-19) stalled in `connect_timeout`
+before authentication, invisibly. The session now reports
+exactly where the chain stands on `/status`: `session.phase`,
+`session.lastStep` (+ age), `session.trace` (the completed
+steps: socket-open → sasl-header-sent/received →
+sasl-mechanisms → sasl-init-sent → sasl-outcome-ok →
+amqp-header-sent/received → open-sent/received →
+cbs-begin-sent/received → cbs-attach-sent →
+cbs-sender/receiver-attached → cbs-credit → put-token-sent/ok
+per topic → data-begin-sent/received → data-attached per
+dataset → ready), `session.bytesReceived`/`bytesSent` and
+`session.lastSocketError` (raw socket/TLS error, if any). Read
+those first — they name the stalling step directly.
+
 Verify against the real broker, in this order, before calling
 Danish boards "realtime" in any user-facing text:
 
