@@ -500,6 +500,15 @@ test('buildDigestPayload: count, singular form, top-3 type examples', () => {
   assert.equal(many.body, '3× B · 2× C · A');
 });
 
+test('buildDigestPayload: county entries deep-link with /?county=, cities keep /?city=', () => {
+  const county = buildDigestPayload('Västerbottens län', [{ type: 'Brand' }], '2026-12-18', 'county');
+  assert.equal(county.url, '/?county=' + encodeURIComponent('Västerbottens län'));
+  const city = buildDigestPayload('Umeå', [{ type: 'Brand' }], '2026-12-18', 'city');
+  assert.equal(city.url, '/?city=Ume%C3%A5');
+  const defaulted = buildDigestPayload('Umeå', [{ type: 'Brand' }], '2026-12-18');
+  assert.equal(defaulted.url, '/?city=Ume%C3%A5');
+});
+
 async function digestSetup(cities, extra = {}) {
   const db = new MemDb();
   const keys = await makeSubscriptionKeys();

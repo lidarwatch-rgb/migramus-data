@@ -561,7 +561,7 @@ export function digestWindow(nowMs) {
   return { digestDate, startMs, endMs, due: nowMs >= endMs };
 }
 
-export function buildDigestPayload(cityName, nightEvents, digestDate) {
+export function buildDigestPayload(cityName, nightEvents, digestDate, kind) {
   const counts = new Map();
   for (const ev of nightEvents) counts.set(ev.type, (counts.get(ev.type) || 0) + 1);
   const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
@@ -573,7 +573,7 @@ export function buildDigestPayload(cityName, nightEvents, digestDate) {
     city: cityName,
     title: `I natt i ${cityName}: ${n} händelse${n === 1 ? '' : 'r'}`,
     body: examples,
-    url: '/?city=' + encodeURIComponent(cityName),
+    url: (kind === 'county' ? '/?county=' : '/?city=') + encodeURIComponent(cityName),
     digestDate,
   };
 }
@@ -637,7 +637,7 @@ export async function runDigestCycle(db, fetchImpl, nowMs, vapid) {
       if (!nightEvents) { summary.errors++; subFailed = true; break; }
       if (!nightEvents.length) { summary.quiet++; continue; } // quiet night: no spam
       if (pushesSent >= MAX_DIGEST_PUSHES_PER_RUN) { subFailed = true; break; }
-      const payload = buildDigestPayload(city.name, nightEvents, win.digestDate);
+      const payload = buildDigestPayload(city.name, nightEvents, win.digestDate, entryKind(city));
       const status = await sendPush(fetchImpl, sub, payload, vapid,
         'digest-' + win.digestDate + '-' + foldName(city.name), nowMs);
       pushesSent++;
