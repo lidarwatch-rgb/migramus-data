@@ -26,7 +26,17 @@ export const DK_RT_CACHE_MAX = 20_000; // hard cap on cached updates; oldest-aim
 export const DK_RT_DAILY_BUDGET_MS = 10 * 3600_000; // connected-time budget per UTC day (~10 object-hours), leaving Waltti headroom in the shared 13,000 GB-s/day
 export const DK_RT_RECONNECT_BACKOFF_MS = 30_000;
 export const DK_RT_TOKEN_REFRESH_MARGIN_MS = 300_000; // re-put tokens this long before the JWT expires
-const DK_RT_MAX_FRAME = 65536;
+// Connection/session shape mirrors AMQPNetLite's defaults (the
+// library in Vejdirektoratet's sample tool): max-frame-size
+// 256 KiB, channel-max 255, session windows 2048, handle-max
+// 1023, and the first transfer-id on every session starting at
+// uint.MaxValue - 2 (AMQPNetLite Session.Default — delivery ids
+// and flow next-outgoing-id must continue from the value the
+// begin declares, so the session record carries it).
+const DK_RT_MAX_FRAME = 262144;
+const DK_RT_CHANNEL_MAX = 255;
+const DK_RT_HANDLE_MAX = 1023;
+const DK_RT_FIRST_OUTGOING_ID = 4294967293; // uint.MaxValue - 2
 
 // The Rejseplanen realtime datasets on Dataudveksleren (portal
 // register, verified 2026-12-19). topic is always
@@ -422,15 +432,27 @@ export function dkRtPerfFields(frame) {
 }
 
 // --- performative builders (fields per AMQP 1.0 §3.2) ---
-export function dkRtBuildOpen({ containerId, hostname, maxFrameSize = DK_RT_MAX_FRAME, channelMax = 100, idleTimeOut = 300000 }) {
+export function dkRtBuildOpen({ containerId, hostname, maxFrameSize = DK_RT_MAX_FRAME, channelMax = DK_RT_CHANNEL_MAX, idleTimeOut = 300000 }) {
   return dkRtPerformative(DK_RT_PERF.open, [
     dkRtEncStr(containerId), dkRtEncStr(hostname), dkRtEncUint(maxFrameSize), [0x60, (channelMax >> 8) & 0xff, channelMax & 0xff], dkRtEncUint(idleTimeOut),
   ]);
 }
-export function dkRtBuildBegin({ remoteChannel = null, nextOutgoingId = 1, incomingWindow = 1024, outgoingWindow = 1024 }) {
+// Begin, field-for-field the AMQPNetLite session default (the
+// library in Vejdirektoratet's own sample tool — the known-good
+// flow against this broker): remote-channel absent on the first
+// begin, next-outgoing-id = uint.MaxValue - 2 (AMQPNetLite's
+// deliberate wrap-exercising start value), windows 2048/2048 and
+// handle-max 1023 (MaxLinksPerSession - 1) SENT EXPLICITLY.
+// Our earlier begin (next-outgoing-id 1, windows 1024, no
+// handle-max) was spec-legal but is the one frame the live
+// broker deterministically never answered (spikes 2026-12-19:
+// trace ends at cbs-begin-sent, bytesReceived frozen, no socket
+// error) — parity with the proven client is the correction.
+export function dkRtBuildBegin({ remoteChannel = null, nextOutgoingId = DK_RT_FIRST_OUTGOING_ID, incomingWindow = 2048, outgoingWindow = 2048, handleMax = DK_RT_HANDLE_MAX }) {
   return dkRtPerformative(DK_RT_PERF.begin, [
     remoteChannel === null ? null : [0x60, (remoteChannel >> 8) & 0xff, remoteChannel & 0xff],
     dkRtEncUint(nextOutgoingId), dkRtEncUint(incomingWindow), dkRtEncUint(outgoingWindow),
+    handleMax === null ? null : dkRtEncUint(handleMax),
   ]);
 }
 export function dkRtBuildSource(address) {
@@ -873,7 +895,12 @@ export class DkAmqpSession {
   }
   sessionRec(ourCh) {
     if (!this.sessions.has(ourCh)) {
-      this.sessions.set(ourCh, { ourCh, peerCh: null, peerNextOut: null, received: 0 });
+      // nextOut: the transfer-id our next outgoing transfer on
+      // this session will carry. It starts where our begin
+      // declares (AMQPNetLite parity) and advances mod 2^32 —
+      // flow frames quote it, so it must never drift from the
+      // delivery ids actually sent.
+      this.sessions.set(ourCh, { ourCh, peerCh: null, peerNextOut: null, received: 0, nextOut: DK_RT_FIRST_OUTGOING_ID });
     }
     return this.sessions.get(ourCh);
   }
@@ -1061,7 +1088,7 @@ export class DkAmqpSession {
           this.cbsBeginSent = true;
           this.sessionRec(this.cbsCh);
           try {
-            this.sendFrame(this.cbsCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
+            this.sendFrame(this.cbsCh, dkRtBuildBegin({}), nowMs);
             this.note('cbs-begin-sent', nowMs);
           } catch (e) { this.handleDrop(nowMs); }
         }
@@ -1193,10 +1220,10 @@ export class DkAmqpSession {
   sendLinkFlow(link, credit, nowMs) {
     const rec = this.sessionRec(link.sessionCh);
     this.sendFrame(link.sessionCh, dkRtBuildFlow({
-      nextIncomingId: (rec.peerNextOut || 1) + rec.received,
-      incomingWindow: 1024,
-      nextOutgoingId: 1,
-      outgoingWindow: 1024,
+      nextIncomingId: (rec.peerNextOut == null ? 1 : rec.peerNextOut) + rec.received,
+      incomingWindow: 2048,
+      nextOutgoingId: rec.nextOut,
+      outgoingWindow: 2048,
       handle: link.handle,
       deliveryCount: (link.initialDeliveryCount || 0) + link.received,
       linkCredit: credit,
@@ -1285,7 +1312,7 @@ export class DkAmqpSession {
         // session record must exist before its begin goes out —
         // the peer's begin reply is matched against it).
         this.sessionRec(this.dataCh);
-        this.sendFrame(this.dataCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
+        this.sendFrame(this.dataCh, dkRtBuildBegin({}), nowMs);
         this.note('data-begin-sent', nowMs);
       }
       return;
@@ -1310,7 +1337,13 @@ export class DkAmqpSession {
         value: this.token.value,
       });
       const tag = new TextEncoder().encode(`cbs-${this.outDeliverySeq}`);
-      const perf = dkRtBuildTransfer({ handle: s2.handle, deliveryId: this.outDeliverySeq, deliveryTag: tag, settled: false });
+      // The delivery id must continue the sequence our begin
+      // declared for THIS session (AMQPNetLite parity start) —
+      // the broker's window math keys off it.
+      const cbsRec = this.sessionRec(this.cbsCh);
+      const deliveryId = cbsRec.nextOut;
+      cbsRec.nextOut = (cbsRec.nextOut + 1) >>> 0;
+      const perf = dkRtBuildTransfer({ handle: s2.handle, deliveryId, deliveryTag: tag, settled: false });
       const frame = new Uint8Array(perf.length + msg.length);
       frame.set(perf, 0);
       frame.set(msg, perf.length);
@@ -1460,6 +1493,21 @@ export class DkAmqpSession {
       trace: this.trace.map(t => ({ step: t.step, at: new Date(t.at).toISOString() })),
       bytesReceived: this.bytesReceived,
       bytesSent: this.bytesSent,
+      // Transport-level truth (see dkRtTcpTransportFactory):
+      // rawChunks/rawChunkBytes count socket chunks at the
+      // reader, before the session sees them. raw ahead of
+      // bytesReceived = our pump lost bytes; raw frozen WITH
+      // bytesReceived while writesResolved advances = the
+      // broker is genuinely silent. Null when the transport
+      // exposes no stats (unit-test fakes).
+      rawChunks: this.transport && this.transport.stats ? this.transport.stats.chunks : null,
+      rawChunkBytes: this.transport && this.transport.stats ? this.transport.stats.chunkBytes : null,
+      rawLastChunkAt: this.transport && this.transport.stats && this.transport.stats.lastChunkAt
+        ? new Date(this.transport.stats.lastChunkAt).toISOString() : null,
+      rawLastChunkSize: this.transport && this.transport.stats ? this.transport.stats.lastChunkSize : null,
+      writesResolved: this.transport && this.transport.stats ? this.transport.stats.writesResolved : null,
+      writesRejected: this.transport && this.transport.stats ? this.transport.stats.writesRejected : null,
+      lastWriteError: this.transport && this.transport.stats ? this.transport.stats.lastWriteError : null,
       lastSocketError: this.lastSocketError,
       messagesReceived: this.stats.messagesReceived,
       updatesIngested: this.stats.updatesIngested,
@@ -1510,6 +1558,17 @@ export async function dkRtTcpTransportFactory(host, port) {
   const socket = connect({ hostname: host, port }, { secureTransport: 'on', allowHalfOpen: false });
   const writer = socket.writable.getWriter();
   const reader = socket.readable.getReader();
+  // Raw wire counters, kept HERE at the reader loop — below the
+  // session's own byte counting — so /status can separate three
+  // worlds that looked identical from outside (spikes
+  // 2026-12-19): the broker never sent (raw frozen too), the
+  // bytes arrived but the session lost them (raw ahead of the
+  // session counters), or our writes never landed (writes
+  // unresolved/rejected). Static numbers only, never payload.
+  const stats = {
+    chunks: 0, chunkBytes: 0, lastChunkAt: 0, lastChunkSize: 0,
+    writesResolved: 0, writesRejected: 0, lastWriteError: null,
+  };
   let handlers = null;
   let closed = false;
   let openedOk = false;
@@ -1541,6 +1600,10 @@ export async function dkRtTcpTransportFactory(host, port) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
+          stats.chunks++;
+          stats.chunkBytes += value.length;
+          stats.lastChunkAt = Date.now();
+          stats.lastChunkSize = value.length;
           if (handlers) handlers.onBytes(value);
           else pendingBytes.push(value);
         }
@@ -1552,8 +1615,15 @@ export async function dkRtTcpTransportFactory(host, port) {
     send(bytes) {
       // Writes are queued by the stream; a failed write is a
       // socket error like any other and closes with its reason.
-      writer.write(bytes).catch((err) => fireClose(err));
+      // Resolution is counted so /status can prove a frame (the
+      // CBS begin, say) actually went out on the wire rather
+      // than sitting in a queue behind a stuck writer.
+      writer.write(bytes).then(
+        () => { stats.writesResolved++; },
+        (err) => { stats.writesRejected++; stats.lastWriteError = dkRtSocketErrorText(err); fireClose(err); },
+      );
     },
+    stats,
     close() {
       try { socket.close(); } catch (e) { /* already gone */ }
       fireClose(null);
