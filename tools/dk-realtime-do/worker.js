@@ -850,6 +850,7 @@ export class DkAmqpSession {
     this.cbsQueue = [];
     this.cbsPending = null; // { topic }
     this.cbsDone = false;
+    this.cbsBeginSent = false; // CBS begin waits for the peer's open (see onAmqpReady)
     this.outDeliverySeq = 0;
     this.stats = {
       connects: 0, messagesReceived: 0, updatesIngested: 0,
@@ -904,6 +905,7 @@ export class DkAmqpSession {
     this.cbsQueue = this.subscriptions.map(s => s.topic); // seeded once per connection
     this.cbsPending = null;
     this.cbsDone = false;
+    this.cbsBeginSent = false;
     this.connectStartedAt = nowMs;
     this.lastSocketError = null;
     this.note('connect-start', nowMs);
@@ -1028,15 +1030,18 @@ export class DkAmqpSession {
   }
 
   onAmqpReady(nowMs) {
-    // AMQP header exchanged: open the connection, then begin
-    // the CBS session (the data session begins after put-tokens,
-    // mirroring the sample's session order).
+    // AMQP header exchanged: send our open ONLY. The CBS
+    // session's begin waits until the peer's open has been
+    // received (handleAmqpFrame): AMQP 1.0 permits pipelining
+    // begin with open, but the live broker never answered a
+    // begin sent that way — the 2026-12-19 spike froze
+    // deterministically right after the broker's open, the
+    // pipelined cbs-begin unanswered (bytesReceived stuck,
+    // no socket error). The data session's begin needs no
+    // such gate: it is sent from pumpCbs only after every
+    // put-token response, long after the peer's open.
     this.sendFrame(0, dkRtBuildOpen({ containerId: this.containerId, hostname: this.host }), nowMs);
     this.note('open-sent', nowMs);
-    const rec = this.sessionRec(this.cbsCh);
-    void rec;
-    this.sendFrame(this.cbsCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
-    this.note('cbs-begin-sent', nowMs);
   }
 
   handleAmqpFrame(frame, nowMs) {
@@ -1047,6 +1052,19 @@ export class DkAmqpSession {
         this.note('open-received', nowMs);
         const idle = fields[4];
         if (Number.isFinite(idle) && idle > 0) this.peerIdleMs = idle;
+        // Peer's open is in: only NOW may the CBS session
+        // begin (see onAmqpReady — a begin pipelined with our
+        // open is never answered by this broker). The session
+        // record must exist before the begin goes out — the
+        // peer's begin reply is matched against it.
+        if (!this.cbsBeginSent) {
+          this.cbsBeginSent = true;
+          this.sessionRec(this.cbsCh);
+          try {
+            this.sendFrame(this.cbsCh, dkRtBuildBegin({ nextOutgoingId: 1, incomingWindow: 1024, outgoingWindow: 1024 }), nowMs);
+            this.note('cbs-begin-sent', nowMs);
+          } catch (e) { this.handleDrop(nowMs); }
+        }
       } else if (code === DK_RT_PERF.close) {
         this.stats.lastError = 'peer_close';
         this.handleDrop(nowMs);
