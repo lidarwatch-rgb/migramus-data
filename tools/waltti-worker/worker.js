@@ -172,6 +172,33 @@ export function decodeProtobufFields(buf) {
 //       duty-cycled — under the quota on its own; today's mixed
 //       real use lands near ~15k/day.
 //
+// EVICTION (measured 2026-12-19, the third failure mode): the
+// duty cycle fixed the quota, but production probing of the DO's
+// own /status surface showed the object itself being RESET
+// roughly ten seconds into every duty-cycle rest — six
+// consecutive lives of 33–45 s each (connect ~7 s, sample 15 s,
+// disconnect, gone), the constructor's `since` changing every
+// time, cache/session/interest zeroed, the 60 s alarm never
+// reached. While the broker socket is open the object survives;
+// once it disconnects to rest, the platform reclaims the
+// connection-less object almost at once (a /status poll every
+// ~4 s kept an instance alive through a whole rest; the app's
+// compose cadence of ~10–15 s did not). Nothing in this file can
+// stop the platform evicting the object — so the object no
+// longer keeps its only copy of anything in memory: the
+// position cache and the interest map are CHECKPOINTED to
+// Durable Object storage (see WalttiVehiclesDO below) and
+// restored on construction. An eviction now costs a reconnect,
+// not the layer: the first answer from a fresh instance serves
+// the restored positions (each still carrying its own feed
+// timestamp, still dropped at WALTTI_MAX_AGE_MS) while the
+// session reconnects behind it. Before this, every reset was a
+// cold start the app-side snapshot compose could only sample at
+// one instant — composes landing in a reset window (a third to
+// a half of each short life) got an empty Waltti slice, which
+// is why Waltti buses flapped on the map and could vanish for
+// minutes at a time despite a healthy broker feed.
+//
 // Honesty rules (same as every Migrabot source): positions are the
 // feed's real GPS (positionEstimated:false), a position older than
 // WALTTI_MAX_AGE_MS is dropped rather than shown stale, feeds with
@@ -188,6 +215,7 @@ export const WALTTI_IDLE_MS = 180_000; // a feed's subscription lapses 3 min aft
 export const WALTTI_TICK_MS = 60_000; // while any feed is wanted, the DO alarm wakes every minute (session upkeep + interest expiry); nothing wanted → no alarm at all
 export const WALTTI_SAMPLE_MS = 15_000; // duty cycle (2026-12-18): the broker connection samples this long, then rests — see the header's SECOND BURN note
 export const WALTTI_REST_MS = 45_000; // duty-cycle rest between samples; queries during the rest are served from the cache
+export const WALTTI_PERSIST_MS = 10_000; // eviction checkpoints: at most one cache write per this interval outside the alarm (see WalttiVehiclesDO.persistCache)
 export const WALTTI_MAX_INTEREST_AREA = 25; // deg² — a /vehicles bbox larger than this registers NO interest (it is still answered from the cache)
 export const WALTTI_MAX_FEEDS_PER_QUERY = 6; // per-query interest cap; the largest bbox∩feed overlaps win
 const MQTT_KEEPALIVE_SEC = 30; // Digitransit docs: keepalive < 60 s, retry ~30 s
@@ -790,6 +818,88 @@ export class WalttiVehiclesDO {
     this.interest = new Map(); // feedId -> ms of the last query that asked for its area
     this.nextAlarmAt = 0; // ms the armed alarm is due (in-memory mirror; avoids a storage write per query)
     this.stats = { startedAt: Date.now(), fetches: 0, alarms: 0, interestRefusals: 0 };
+    // Eviction survival (2026-12-19, see the header's EVICTION
+    // note): the platform resets this object seconds into a
+    // duty-cycle rest, so the cache and the interest map are
+    // checkpointed to DO storage and restored here. Restoration
+    // is asynchronous (storage reads), so fetch()/alarm() await
+    // this.ready before answering; it resolves immediately when
+    // storage is unavailable (unit tests, non-DO hosts), leaving
+    // the historical in-memory-only behaviour.
+    this.restored = { vehicles: 0, feeds: [] }; // what the restore brought back (for /status)
+    this.lastPersistAt = 0; // ms of the last cache checkpoint (throttle)
+    this.ready = this.restorePersisted();
+  }
+  // Storage is used only through its async KV surface
+  // (get/put/delete) and only when it exists — every call is
+  // best-effort: a storage failure must never break the live
+  // path, it just returns this instance to in-memory behaviour.
+  storageKv() {
+    const s = this.state && this.state.storage;
+    return s && typeof s.get === 'function' && typeof s.put === 'function' ? s : null;
+  }
+  async restorePersisted() {
+    const kv = this.storageKv();
+    if (!kv) return;
+    const now = Date.now();
+    try {
+      const savedInterest = await kv.get('waltti:interest');
+      if (Array.isArray(savedInterest)) {
+        for (const [id, seen] of savedInterest) {
+          // Same lapse rule as live interest: a feed nobody has
+          // asked for within WALTTI_IDLE_MS is not resurrected.
+          if (walttiFeedById(id) && Number.isFinite(seen) && now - seen <= WALTTI_IDLE_MS) {
+            this.interest.set(id, seen);
+            this.restored.feeds.push(id);
+          }
+        }
+      }
+      const savedCache = await kv.get('waltti:cache');
+      if (savedCache && Array.isArray(savedCache.vehicles)) {
+        for (const v of savedCache.vehicles) {
+          // ingest re-applies the freshness law: a position whose
+          // own feed timestamp is already too old never re-enters.
+          if (this.cache.ingest(v, now)) this.restored.vehicles++;
+        }
+      }
+    } catch (e) { /* best-effort — in-memory behaviour is the fallback */ }
+  }
+  // Checkpoint the interest map (one small write per query that
+  // registers interest — fetches already bill 1 each, and this is
+  // what lets a post-eviction instance know what was wanted).
+  persistInterest() {
+    const kv = this.storageKv();
+    if (!kv) return;
+    try {
+      const p = kv.put('waltti:interest', [...this.interest.entries()]);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) { /* best-effort */ }
+  }
+  // Checkpoint the position cache, throttled to one write per
+  // WALTTI_PERSIST_MS outside the alarm (which forces its own):
+  // during a 15 s sample with queries flowing this captures the
+  // sample's freshest positions within seconds; the blob is one
+  // JSON value of ~200 small records — noise next to the message
+  // volume the quota actually bills.
+  async persistCache(nowMs, force = false) {
+    const kv = this.storageKv();
+    if (!kv) return;
+    // The throttle keeps a busy sample from writing constantly;
+    // an EMPTY cache never consumes it — with nothing to save
+    // there is nothing to protect, and the first non-empty
+    // checkpoint must not wait out a window an empty one opened.
+    const vehicles = this.cache.query(null, nowMs);
+    if (!vehicles.length) {
+      if (force && typeof kv.delete === 'function') {
+        try { await kv.delete('waltti:cache'); } catch (e) { /* best-effort */ }
+      }
+      return;
+    }
+    if (!force && nowMs - this.lastPersistAt < WALTTI_PERSIST_MS) return;
+    this.lastPersistAt = nowMs;
+    try {
+      await kv.put('waltti:cache', { savedAt: nowMs, vehicles });
+    } catch (e) { /* best-effort */ }
   }
   // Feeds still inside their idle window; expired entries are
   // dropped as a side effect.
@@ -813,19 +923,35 @@ export class WalttiVehiclesDO {
     for (const id of feedIds) {
       if (walttiFeedById(id)) this.interest.set(id, nowMs);
     }
+    if (feedIds.length) this.persistInterest();
     this.applyInterest(nowMs);
     await this.armAlarm(nowMs);
   }
-  // Keep a one-minute alarm armed while anything is wanted. The
+  // When the next upkeep alarm should fire: normally one tick
+  // out — but never past the end of a duty-cycle rest. The rest
+  // ends 45 s after a sample; the tick grid is 60 s, so an alarm
+  // armed on the plain grid can fire just BEFORE the rest ends
+  // (ensureConnected correctly refuses) and the following tick
+  // then lands a full minute after the rest did — the cache
+  // ages toward the 120 s drop line for no reason. Arming at
+  // restUntil when it comes first keeps the cycle tight.
+  nextAlarmTime(nowMs) {
+    let at = nowMs + WALTTI_TICK_MS;
+    const rest = this.session && this.session.restUntil;
+    if (rest && rest > nowMs && rest < at) at = rest;
+    return at;
+  }
+  // Keep an upkeep alarm armed while anything is wanted. The
   // in-memory mirror keeps this from becoming a storage write on
   // every map poll; an eviction resets the mirror, and the next
   // query (or a surviving persisted alarm) re-arms.
   async armAlarm(nowMs) {
     if (!this.interest.size) return; // nothing wanted — stand down completely
-    if (this.nextAlarmAt > nowMs && this.nextAlarmAt <= nowMs + WALTTI_TICK_MS) return;
+    const want = this.nextAlarmTime(nowMs);
+    if (this.nextAlarmAt > nowMs && this.nextAlarmAt <= want) return;
     try {
-      await this.state.storage.setAlarm(nowMs + WALTTI_TICK_MS);
-      this.nextAlarmAt = nowMs + WALTTI_TICK_MS;
+      await this.state.storage.setAlarm(want);
+      this.nextAlarmAt = want;
     } catch (e) { /* alarms are best-effort; queries still work */ }
   }
   // Approximate billed Durable Object requests since this
@@ -847,6 +973,7 @@ export class WalttiVehiclesDO {
     const url = new URL(request.url);
     const now = Date.now();
     this.stats.fetches++;
+    await this.ready; // eviction restore lands before any answer is composed
     if (url.pathname === '/vehicles') {
       const parts = String(url.searchParams.get('bbox') || '').split(',').map(Number);
       const bbox = parts.length === 4 && parts.every(Number.isFinite) ? parts : null;
@@ -862,6 +989,7 @@ export class WalttiVehiclesDO {
       const feeds = bbox ? walttiInterestFeeds(bbox).map(f => f.id) : [];
       if (touched.length > feeds.length) this.stats.interestRefusals++;
       await this.noteInterest(feeds, now);
+      await this.persistCache(now); // throttled checkpoint — a reset after this answer loses at most seconds of positions
       const st = this.session.status();
       return new Response(JSON.stringify({
         vehicles: this.cache.query(bbox, now),
@@ -874,6 +1002,7 @@ export class WalttiVehiclesDO {
     if (url.pathname === '/status') {
       return new Response(JSON.stringify({
         session: this.session.status(),
+        restored: this.restored, // eviction survival: what this instance was born with (0/[] on a truly cold start)
         cached: this.cache.size(),
         interestRefusals: this.stats.interestRefusals,
         interest: [...this.interest.entries()].map(([feed, seen]) => ({
@@ -892,16 +1021,23 @@ export class WalttiVehiclesDO {
   // down completely when nothing is wanted, so an idle DO burns
   // no quota at all.
   async alarm() {
+    await this.ready; // a persisted alarm can be this instance's first event after an eviction
     const now = Date.now();
     this.stats.alarms++;
     this.nextAlarmAt = 0;
     this.cache.prune(now);
     this.applyInterest(now);
     this.session.tick(now);
+    // Forced checkpoint once a minute while anything is wanted:
+    // the alarm is the only heartbeat a quiet-but-watched area
+    // has, and this write is what the next instance restores.
+    await this.persistCache(now, true);
     if (this.interest.size) {
+      this.persistInterest();
       try {
-        await this.state.storage.setAlarm(now + WALTTI_TICK_MS);
-        this.nextAlarmAt = now + WALTTI_TICK_MS;
+        const want = this.nextAlarmTime(now);
+        await this.state.storage.setAlarm(want);
+        this.nextAlarmAt = want;
       } catch (e) { /* best-effort */ }
     }
   }
