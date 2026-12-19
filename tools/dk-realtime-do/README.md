@@ -62,13 +62,13 @@ migrations, so deploy the Waltti way:
 ## Adding datasets (subscription GUIDs)
 
 `DK_SIRI_SUBSCRIPTIONS` (a var, editable in the dashboard) maps
-dataset id → subscription GUID. Only Movia (788) is known so
-far. Each other dataset's GUID is shown in the portal's
-subscribe popup for THAT dataset while logged in
-(du.vd.dk → the dataset → the subscription/AMQP info). Capture
-them for 785, 789, 801, 783, 786, 787, 790, 808 (and confirm
-799/800 are actually attached to the service account), then
-extend the JSON — no code change needed.
+dataset id → subscription GUID. All 11 datasets' GUIDs were
+captured from the portal's subscribe popups on 2026-12-19
+(788, 785, 789, 801, 783, 786, 787, 790, 808, plus bonus
+799 Lokaltog and 800 Öresundståg — both confirmed attached)
+and are set in wrangler.toml; the full register is in
+~/workspace/dk-realtime/CONNECTION.md. Extending the JSON
+needs no code change.
 
 ## Live spike checklist (first real connection)
 

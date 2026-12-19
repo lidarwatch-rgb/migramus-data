@@ -6,7 +6,7 @@ deploys from that directory once the Worker is connected in the
 dashboard (see README.md).
 
 NOTE: wrangler.toml carries only non-secret identifiers (tenant/client
-ids + the Movia subscription GUID). The one secret —
+ids + the 11 subscription GUIDs). The one secret —
 DK_SIRI_CLIENT_SECRET — is never in these files; Petri pastes it
 himself in the Cloudflare dashboard.
 

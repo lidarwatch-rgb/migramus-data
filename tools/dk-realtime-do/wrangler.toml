@@ -11,7 +11,7 @@ compatibility_date = "2025-06-01"
 [vars]
 DK_SIRI_TENANT_ID = "f1044067-8c60-4022-98d8-69306c5f7238"
 DK_SIRI_CLIENT_ID = "9def89cd-1a3a-44a5-82fe-df5a91872ad2"
-DK_SIRI_SUBSCRIPTIONS = "{\"788\":\"07fb2248-4663-470c-a687-7623339c1d73\"}"
+DK_SIRI_SUBSCRIPTIONS = "{\"788\":\"07fb2248-4663-470c-a687-7623339c1d73\",\"785\":\"7508b686-32e1-4ff3-9946-45d202a43967\",\"789\":\"da95fcab-a48c-4669-8fcc-ac886b07b8a6\",\"801\":\"3580a132-d1b2-4dbe-b04a-3d60c90af254\",\"783\":\"09ea347b-2aee-4d73-ad62-ccb51e8b7f58\",\"786\":\"effe134e-1519-4e16-803c-a49c450f46a0\",\"787\":\"1decc947-f2e7-451b-b558-7d89791bd0d7\",\"790\":\"f4745a51-40c4-4af9-a64c-5e97f7d721d2\",\"808\":\"2ec034ab-83ab-42d5-ad6c-455cb6c734b7\",\"799\":\"44fe1d66-eb63-4dd3-b5b5-844f67598d77\",\"800\":\"70e8449d-0bfe-4091-a2b6-553a9e5c7e8b\"}"
 
 [[durable_objects.bindings]]
 name = "DK_REALTIME"
