@@ -1,0 +1,146 @@
+{
+ "v": 1,
+ "country": "de",
+ "window": [
+  "2026-12-19",
+  "2027-01-16"
+ ],
+ "total": 444285,
+ "shards": {
+  "0": {
+   "file": "de-stops-search-0.json",
+   "rows": 41,
+   "bytes": 2834
+  },
+  "a": {
+   "file": "de-stops-search-a.json",
+   "rows": 18940,
+   "bytes": 1275131
+  },
+  "b": {
+   "file": "de-stops-search-b.json",
+   "rows": 48631,
+   "bytes": 3347334
+  },
+  "c": {
+   "file": "de-stops-search-c.json",
+   "rows": 5548,
+   "bytes": 376778
+  },
+  "d": {
+   "file": "de-stops-search-d.json",
+   "rows": 20993,
+   "bytes": 1398991
+  },
+  "e": {
+   "file": "de-stops-search-e.json",
+   "rows": 18844,
+   "bytes": 1261343
+  },
+  "f": {
+   "file": "de-stops-search-f.json",
+   "rows": 14575,
+   "bytes": 1023630
+  },
+  "g": {
+   "file": "de-stops-search-g.json",
+   "rows": 26120,
+   "bytes": 1773446
+  },
+  "h": {
+   "file": "de-stops-search-h.json",
+   "rows": 37640,
+   "bytes": 2545455
+  },
+  "i": {
+   "file": "de-stops-search-i.json",
+   "rows": 4388,
+   "bytes": 287941
+  },
+  "j": {
+   "file": "de-stops-search-j.json",
+   "rows": 3217,
+   "bytes": 212710
+  },
+  "k": {
+   "file": "de-stops-search-k.json",
+   "rows": 27331,
+   "bytes": 1854101
+  },
+  "l": {
+   "file": "de-stops-search-l.json",
+   "rows": 25133,
+   "bytes": 1704734
+  },
+  "m": {
+   "file": "de-stops-search-m.json",
+   "rows": 24657,
+   "bytes": 1679786
+  },
+  "n": {
+   "file": "de-stops-search-n.json",
+   "rows": 19511,
+   "bytes": 1329940
+  },
+  "o": {
+   "file": "de-stops-search-o.json",
+   "rows": 15370,
+   "bytes": 1041294
+  },
+  "p": {
+   "file": "de-stops-search-p.json",
+   "rows": 13063,
+   "bytes": 858542
+  },
+  "q": {
+   "file": "de-stops-search-q.json",
+   "rows": 597,
+   "bytes": 39181
+  },
+  "r": {
+   "file": "de-stops-search-r.json",
+   "rows": 21757,
+   "bytes": 1467668
+  },
+  "s": {
+   "file": "de-stops-search-s.json",
+   "rows": 39318,
+   "bytes": 2666548
+  },
+  "t": {
+   "file": "de-stops-search-t.json",
+   "rows": 9433,
+   "bytes": 623858
+  },
+  "u": {
+   "file": "de-stops-search-u.json",
+   "rows": 5426,
+   "bytes": 354145
+  },
+  "v": {
+   "file": "de-stops-search-v.json",
+   "rows": 6104,
+   "bytes": 401796
+  },
+  "w": {
+   "file": "de-stops-search-w.json",
+   "rows": 32500,
+   "bytes": 2214879
+  },
+  "x": {
+   "file": "de-stops-search-x.json",
+   "rows": 163,
+   "bytes": 9864
+  },
+  "y": {
+   "file": "de-stops-search-y.json",
+   "rows": 9,
+   "bytes": 673
+  },
+  "z": {
+   "file": "de-stops-search-z.json",
+   "rows": 4976,
+   "bytes": 329790
+  }
+ }
+}

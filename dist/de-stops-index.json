@@ -1,0 +1,146 @@
+{
+ "v": 1,
+ "country": "de",
+ "window": [
+  "2026-12-19",
+  "2027-01-16"
+ ],
+ "total": 481992,
+ "shards": {
+  "0": {
+   "file": "de-stops-0.json",
+   "rows": 45,
+   "bytes": 3434
+  },
+  "a": {
+   "file": "de-stops-a.json",
+   "rows": 20781,
+   "bytes": 1623884
+  },
+  "b": {
+   "file": "de-stops-b.json",
+   "rows": 52070,
+   "bytes": 4143579
+  },
+  "c": {
+   "file": "de-stops-c.json",
+   "rows": 5949,
+   "bytes": 467874
+  },
+  "d": {
+   "file": "de-stops-d.json",
+   "rows": 23412,
+   "bytes": 1816295
+  },
+  "e": {
+   "file": "de-stops-e.json",
+   "rows": 20435,
+   "bytes": 1595852
+  },
+  "f": {
+   "file": "de-stops-f.json",
+   "rows": 16209,
+   "bytes": 1310013
+  },
+  "g": {
+   "file": "de-stops-g.json",
+   "rows": 28063,
+   "bytes": 2213390
+  },
+  "h": {
+   "file": "de-stops-h.json",
+   "rows": 40461,
+   "bytes": 3168956
+  },
+  "i": {
+   "file": "de-stops-i.json",
+   "rows": 4780,
+   "bytes": 369567
+  },
+  "j": {
+   "file": "de-stops-j.json",
+   "rows": 3428,
+   "bytes": 268899
+  },
+  "k": {
+   "file": "de-stops-k.json",
+   "rows": 29159,
+   "bytes": 2295646
+  },
+  "l": {
+   "file": "de-stops-l.json",
+   "rows": 26872,
+   "bytes": 2119370
+  },
+  "m": {
+   "file": "de-stops-m.json",
+   "rows": 26727,
+   "bytes": 2105977
+  },
+  "n": {
+   "file": "de-stops-n.json",
+   "rows": 21409,
+   "bytes": 1704040
+  },
+  "o": {
+   "file": "de-stops-o.json",
+   "rows": 16743,
+   "bytes": 1326732
+  },
+  "p": {
+   "file": "de-stops-p.json",
+   "rows": 14371,
+   "bytes": 1117289
+  },
+  "q": {
+   "file": "de-stops-q.json",
+   "rows": 612,
+   "bytes": 47520
+  },
+  "r": {
+   "file": "de-stops-r.json",
+   "rows": 23674,
+   "bytes": 1852563
+  },
+  "s": {
+   "file": "de-stops-s.json",
+   "rows": 42688,
+   "bytes": 3368430
+  },
+  "t": {
+   "file": "de-stops-t.json",
+   "rows": 10497,
+   "bytes": 817917
+  },
+  "u": {
+   "file": "de-stops-u.json",
+   "rows": 6046,
+   "bytes": 465704
+  },
+  "v": {
+   "file": "de-stops-v.json",
+   "rows": 6514,
+   "bytes": 504568
+  },
+  "w": {
+   "file": "de-stops-w.json",
+   "rows": 35359,
+   "bytes": 2787821
+  },
+  "x": {
+   "file": "de-stops-x.json",
+   "rows": 197,
+   "bytes": 14901
+  },
+  "y": {
+   "file": "de-stops-y.json",
+   "rows": 19,
+   "bytes": 1569
+  },
+  "z": {
+   "file": "de-stops-z.json",
+   "rows": 5472,
+   "bytes": 423112
+  }
+ }
+}
