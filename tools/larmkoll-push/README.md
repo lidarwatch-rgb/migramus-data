@@ -72,6 +72,44 @@ Digest fetches add at most (digest cities) register requests per
 day — one per digest city per day in practice, since the guard
 marks the subscription done at the first post-07:00 run.
 
+## Follow entries v3: county follows, group filters, quiet hours
+
+A follow entry (`cities` array) may now carry three extra fields;
+legacy entries without them behave exactly as before:
+
+- **`kind`: `"city"` (default) or `"county"`.** A county entry's
+  `name` is a county name (e.g. `"Västerbottens län"`) and matches
+  every event whose register county (`location.name`, exposed by
+  the parser as `county`) equals it exactly. Its push payload links
+  to `/?county={name}` instead of `/?city={name}`.
+- **`groups`: an optional list of up to 5 group ids** —
+  `brott`, `brand`, `trafik`, `ovrigt`, `vag`. When present and
+  non-empty, only events whose group is listed match *for that
+  entry*; absent/empty means all groups. The grouping mirrors the
+  app's `feed-utils.js` exactly (ordered rules on the folded type:
+  brand → trafik → brott, fallback `ovrigt`), so `Brand`/`Mordbrand`
+  are fires, never robberies, and `Rattfylleri` is traffic, not
+  crime. `vag` is reserved — no police type maps to it yet. The
+  subscription-level `types` filter still applies globally, on top
+  of every entry, in both the alarm diff and the digest.
+- **`quiet`: an optional boolean.** During **quiet hours,
+  23:00–06:00 Europe/Stockholm**, an event that matches only
+  through `quiet: true` entries is *held* — no push — unless it is
+  **major**: its group is `brand`, or its folded type contains
+  `mord`, `dråp` (folded `drap`), `explosion` or `skottlossning`.
+  Held events are processed, not deferred: the watermark advances
+  past them, so they never arrive late after 06:00. If the same
+  event also matches through a non-quiet entry it pushes normally.
+  Nothing is lost for a quiet user who also has `digest: true`:
+  held events published 22:00–07:00 still appear in the 07:00
+  morning digest, which reads the night window itself and is not
+  affected by `quiet`. Digest entries may also be county follows
+  and honour the per-entry `groups` filter.
+
+Invalid v3 values (`kind` outside `"city"`/`"county"`, a `groups`
+entry outside the id set or more than 5 of them, a non-boolean
+`quiet`) are rejected with a 400 by `validateFollows`.
+
 ## Quota math (free tier)
 
 Fixed cost: **1,440 cron runs/day** = 1,440 Worker invocations +

@@ -164,6 +164,33 @@ test('DO API: the digest flag round-trips through subscribe, GET and PATCH', asy
   assert.equal(badFlag.status, 400, 'a non-boolean digest flag is a client error');
 });
 
+test('DO API: v3 follow entries (kind/groups/quiet) round-trip; bad v3 values are a 400', async () => {
+  const inst = new HandelsePushDO(makeCtx(), {});
+  const call = (path, method, body, token) => inst.fetch(new Request('https://larmkoll-push.internal' + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  }));
+  const keys = await makeKeys();
+  const entry = { name: 'Västerbottens län', kind: 'county', groups: ['brand', 'brott'], quiet: true, digest: true };
+  const subResp = await call('/subscriptions', 'POST', {
+    subscription: { endpoint: 'https://push.example/v3', keys },
+    cities: [entry],
+  });
+  assert.equal(subResp.status, 201);
+  const { token } = await subResp.json();
+
+  const me = await (await call('/subscriptions/me', 'GET', null, token)).json();
+  assert.deepEqual(me.cities, [entry]);
+
+  const badKind = await call('/subscriptions/me', 'PATCH', { cities: [{ name: 'Umeå', kind: 'region' }] }, token);
+  assert.equal(badKind.status, 400, 'an unknown kind is a client error');
+  const badGroups = await call('/subscriptions/me', 'PATCH', { cities: [{ name: 'Umeå', groups: ['nope'] }] }, token);
+  assert.equal(badGroups.status, 400, 'an unknown group id is a client error');
+  const badQuiet = await call('/subscriptions/me', 'PATCH', { cities: [{ name: 'Umeå', quiet: 'yes' }] }, token);
+  assert.equal(badQuiet.status, 400, 'a non-boolean quiet flag is a client error');
+});
+
 test('DO storage: a pre-digest database gains last_digest_date on construction', async () => {
   const ctx = makeCtx();
   // The v1 schema, exactly as deployed before the digest existed.
