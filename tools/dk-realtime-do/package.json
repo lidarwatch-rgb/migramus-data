@@ -1,1 +1,1 @@
-{"private":true,"type":"module"}
+{"private":true,"scripts":{"build":"node --check worker.js"},"type":"module"}
