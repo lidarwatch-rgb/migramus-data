@@ -432,9 +432,21 @@ export function dkRtPerfFields(frame) {
 }
 
 // --- performative builders (fields per AMQP 1.0 §3.2) ---
-export function dkRtBuildOpen({ containerId, hostname, maxFrameSize = DK_RT_MAX_FRAME, channelMax = DK_RT_CHANNEL_MAX, idleTimeOut = 300000 }) {
+// Open, field-for-field the AMQPNetLite connection default:
+// idle-time-out is ABSENT (not 0) — AMQPNetLite's standard flow
+// omits the field entirely. We advertised 300000 ms through the
+// parity round (bd49179); it was the last single-variable delta
+// against the known-good client while the broker still never
+// answered our CBS begin, so this A/B removes the field outright
+// (idleTimeOut stays settable for tests/diagnostics; a null value
+// trims the trailing field in dkRtListBytes). Our own heartbeat
+// sending keys off the PEER's idle-time-out (peerIdleMs), never
+// off the value we advertise, so omitting it changes nothing
+// locally.
+export function dkRtBuildOpen({ containerId, hostname, maxFrameSize = DK_RT_MAX_FRAME, channelMax = DK_RT_CHANNEL_MAX, idleTimeOut = null }) {
   return dkRtPerformative(DK_RT_PERF.open, [
-    dkRtEncStr(containerId), dkRtEncStr(hostname), dkRtEncUint(maxFrameSize), [0x60, (channelMax >> 8) & 0xff, channelMax & 0xff], dkRtEncUint(idleTimeOut),
+    dkRtEncStr(containerId), dkRtEncStr(hostname), dkRtEncUint(maxFrameSize), [0x60, (channelMax >> 8) & 0xff, channelMax & 0xff],
+    idleTimeOut === null || idleTimeOut === undefined ? null : dkRtEncUint(idleTimeOut),
   ]);
 }
 // Begin, field-for-field the AMQPNetLite session default (the

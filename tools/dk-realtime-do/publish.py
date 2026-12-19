@@ -92,7 +92,7 @@ def main():
     status, tree = api('POST', f'/repos/{OWNER}/{REPO}/git/trees',
                        {'base_tree': base_tree, 'tree': tree_entries})
     status, commit = api('POST', f'/repos/{OWNER}/{REPO}/git/commits',
-                         {'message': 'dk-realtime-do: handshake phase tracing in /status, opened-gated socket transport, attach field fix',
+                         {'message': 'dk-realtime-do: A/B — OPEN sent without idle-time-out (AMQPNetLite omits the field)',
                           'tree': tree['sha'], 'parents': [head_sha]})
     status, updated = api('PATCH', f'/repos/{OWNER}/{REPO}/git/refs/heads/main',
                           {'sha': commit['sha']})
