@@ -1,0 +1,1 @@
+{"v":1,"kind":"stops-search","country":"fr","shard":"x","idPrefixes":["StopArea:OCE","IDFM:"],"datasets":["fr-rail","fr-idf-a","fr-idf-m"],"names":["Xertigny","Xavier Bichat","Xavier Monteny"],"ids":[[0,"87144121"],[1,"73746"],[1,"73294"]],"lats":[4805302,4885168,4888986],"lons":[637682,257767,253299],"ds":[0,1,2]}

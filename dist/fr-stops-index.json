@@ -1,0 +1,146 @@
+{
+ "v": 1,
+ "country": "fr",
+ "window": [
+  "2026-12-20",
+  "2027-01-17"
+ ],
+ "total": 67308,
+ "shards": {
+  "0": {
+   "file": "fr-stops-0.json",
+   "rows": 357,
+   "bytes": 28052
+  },
+  "a": {
+   "file": "fr-stops-a.json",
+   "rows": 3213,
+   "bytes": 249907
+  },
+  "b": {
+   "file": "fr-stops-b.json",
+   "rows": 4761,
+   "bytes": 362114
+  },
+  "c": {
+   "file": "fr-stops-c.json",
+   "rows": 10137,
+   "bytes": 789679
+  },
+  "d": {
+   "file": "fr-stops-d.json",
+   "rows": 1607,
+   "bytes": 120892
+  },
+  "e": {
+   "file": "fr-stops-e.json",
+   "rows": 2594,
+   "bytes": 202492
+  },
+  "f": {
+   "file": "fr-stops-f.json",
+   "rows": 2149,
+   "bytes": 165568
+  },
+  "g": {
+   "file": "fr-stops-g.json",
+   "rows": 3379,
+   "bytes": 257453
+  },
+  "h": {
+   "file": "fr-stops-h.json",
+   "rows": 1822,
+   "bytes": 144991
+  },
+  "i": {
+   "file": "fr-stops-i.json",
+   "rows": 459,
+   "bytes": 35573
+  },
+  "j": {
+   "file": "fr-stops-j.json",
+   "rows": 1721,
+   "bytes": 133901
+  },
+  "k": {
+   "file": "fr-stops-k.json",
+   "rows": 156,
+   "bytes": 11926
+  },
+  "l": {
+   "file": "fr-stops-l.json",
+   "rows": 3218,
+   "bytes": 246522
+  },
+  "m": {
+   "file": "fr-stops-m.json",
+   "rows": 6923,
+   "bytes": 529485
+  },
+  "n": {
+   "file": "fr-stops-n.json",
+   "rows": 902,
+   "bytes": 71236
+  },
+  "o": {
+   "file": "fr-stops-o.json",
+   "rows": 609,
+   "bytes": 46505
+  },
+  "p": {
+   "file": "fr-stops-p.json",
+   "rows": 7623,
+   "bytes": 600535
+  },
+  "q": {
+   "file": "fr-stops-q.json",
+   "rows": 280,
+   "bytes": 22182
+  },
+  "r": {
+   "file": "fr-stops-r.json",
+   "rows": 4630,
+   "bytes": 367658
+  },
+  "s": {
+   "file": "fr-stops-s.json",
+   "rows": 4856,
+   "bytes": 371466
+  },
+  "t": {
+   "file": "fr-stops-t.json",
+   "rows": 1861,
+   "bytes": 138137
+  },
+  "u": {
+   "file": "fr-stops-u.json",
+   "rows": 143,
+   "bytes": 11007
+  },
+  "v": {
+   "file": "fr-stops-v.json",
+   "rows": 3101,
+   "bytes": 236599
+  },
+  "w": {
+   "file": "fr-stops-w.json",
+   "rows": 183,
+   "bytes": 14386
+  },
+  "x": {
+   "file": "fr-stops-x.json",
+   "rows": 7,
+   "bytes": 539
+  },
+  "y": {
+   "file": "fr-stops-y.json",
+   "rows": 97,
+   "bytes": 7075
+  },
+  "z": {
+   "file": "fr-stops-z.json",
+   "rows": 520,
+   "bytes": 40913
+  }
+ }
+}

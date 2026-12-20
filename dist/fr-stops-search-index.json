@@ -1,0 +1,146 @@
+{
+ "v": 1,
+ "country": "fr",
+ "window": [
+  "2026-12-20",
+  "2027-01-17"
+ ],
+ "total": 22781,
+ "shards": {
+  "0": {
+   "file": "fr-stops-search-0.json",
+   "rows": 121,
+   "bytes": 6154
+  },
+  "a": {
+   "file": "fr-stops-search-a.json",
+   "rows": 1090,
+   "bytes": 53293
+  },
+  "b": {
+   "file": "fr-stops-search-b.json",
+   "rows": 1645,
+   "bytes": 77765
+  },
+  "c": {
+   "file": "fr-stops-search-c.json",
+   "rows": 3572,
+   "bytes": 175683
+  },
+  "d": {
+   "file": "fr-stops-search-d.json",
+   "rows": 565,
+   "bytes": 27371
+  },
+  "e": {
+   "file": "fr-stops-search-e.json",
+   "rows": 846,
+   "bytes": 39733
+  },
+  "f": {
+   "file": "fr-stops-search-f.json",
+   "rows": 739,
+   "bytes": 35340
+  },
+  "g": {
+   "file": "fr-stops-search-g.json",
+   "rows": 1141,
+   "bytes": 54610
+  },
+  "h": {
+   "file": "fr-stops-search-h.json",
+   "rows": 592,
+   "bytes": 29649
+  },
+  "i": {
+   "file": "fr-stops-search-i.json",
+   "rows": 153,
+   "bytes": 7667
+  },
+  "j": {
+   "file": "fr-stops-search-j.json",
+   "rows": 555,
+   "bytes": 26705
+  },
+  "k": {
+   "file": "fr-stops-search-k.json",
+   "rows": 54,
+   "bytes": 2892
+  },
+  "l": {
+   "file": "fr-stops-search-l.json",
+   "rows": 1124,
+   "bytes": 54223
+  },
+  "m": {
+   "file": "fr-stops-search-m.json",
+   "rows": 2319,
+   "bytes": 108846
+  },
+  "n": {
+   "file": "fr-stops-search-n.json",
+   "rows": 282,
+   "bytes": 13745
+  },
+  "o": {
+   "file": "fr-stops-search-o.json",
+   "rows": 188,
+   "bytes": 9195
+  },
+  "p": {
+   "file": "fr-stops-search-p.json",
+   "rows": 2362,
+   "bytes": 113545
+  },
+  "q": {
+   "file": "fr-stops-search-q.json",
+   "rows": 87,
+   "bytes": 4571
+  },
+  "r": {
+   "file": "fr-stops-search-r.json",
+   "rows": 1520,
+   "bytes": 73698
+  },
+  "s": {
+   "file": "fr-stops-search-s.json",
+   "rows": 1764,
+   "bytes": 90287
+  },
+  "t": {
+   "file": "fr-stops-search-t.json",
+   "rows": 658,
+   "bytes": 31517
+  },
+  "u": {
+   "file": "fr-stops-search-u.json",
+   "rows": 51,
+   "bytes": 2725
+  },
+  "v": {
+   "file": "fr-stops-search-v.json",
+   "rows": 1049,
+   "bytes": 50765
+  },
+  "w": {
+   "file": "fr-stops-search-w.json",
+   "rows": 61,
+   "bytes": 3306
+  },
+  "x": {
+   "file": "fr-stops-search-x.json",
+   "rows": 3,
+   "bytes": 316
+  },
+  "y": {
+   "file": "fr-stops-search-y.json",
+   "rows": 40,
+   "bytes": 2149
+  },
+  "z": {
+   "file": "fr-stops-search-z.json",
+   "rows": 200,
+   "bytes": 10193
+  }
+ }
+}
